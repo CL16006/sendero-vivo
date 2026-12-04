@@ -27,7 +27,7 @@ function normalizeAngleDeg(deg: number): number {
   return d;
 }
 
-export const TopCompass: React.FC<TopCompassProps> = ({ cameraYaw, trackedTarget }) => {
+export const TopCompass: React.FC<TopCompassProps> = React.memo(({ cameraYaw, trackedTarget }) => {
   // cameraYaw = 0 looks toward -Z (North = 0 deg)
   const headingDeg = (-cameraYaw * 180) / Math.PI;
 
@@ -74,4 +74,4 @@ export const TopCompass: React.FC<TopCompassProps> = ({ cameraYaw, trackedTarget
       </div>
     </div>
   );
-};
+});

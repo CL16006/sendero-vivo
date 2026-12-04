@@ -85,7 +85,7 @@ const TOOL_ICON: Record<EquipmentId, React.ReactNode> = {
   drone: <Plane className="w-3.5 h-3.5" />,
 };
 
-export const BottomDock: React.FC<BottomDockProps> = ({
+export const BottomDock: React.FC<BottomDockProps> = React.memo(({
   collapsed,
   onToggleCollapse,
   discoveredCount,
@@ -362,4 +362,4 @@ export const BottomDock: React.FC<BottomDockProps> = ({
       </div>
     </div>
   );
-};
+});

@@ -28,6 +28,24 @@ export default defineConfig(() => {
         },
       },
     ],
+    build: {
+      rolldownOptions: {
+        output: {
+          codeSplitting: {
+            groups: [
+              {
+                name: 'three',
+                test: /node_modules[\\/]three/,
+              },
+              {
+                name: 'vendor',
+                test: /node_modules[\\/](react|react-dom|lucide-react|motion)/,
+              },
+            ],
+          },
+        },
+      },
+    },
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),

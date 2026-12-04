@@ -64,6 +64,10 @@ const _vec3A = new THREE.Vector3();
 const _vec3B = new THREE.Vector3();
 const _targetColorA = new THREE.Color();
 const _targetColorB = new THREE.Color();
+const _rainSkyColor = new THREE.Color(0x526370);
+const _fogSkyColor = new THREE.Color(0xc4d0d6);
+const _rainFogColor = new THREE.Color(0x475569);
+const _fogFogColor = new THREE.Color(0xcbd5e1);
 
 function dampAngle(current: number, target: number, lambda: number, dt: number): number {
   let diff = (target - current) % (Math.PI * 2);
@@ -229,6 +233,7 @@ interface SpeciesNode {
   fleeOffsetX: number;
   fleeOffsetZ: number;
   lastCallTime: number;
+  animatedPart: THREE.Object3D | null;
 }
 
 interface InteractableNode {
@@ -236,18 +241,23 @@ interface InteractableNode {
   group: THREE.Group;
   ring: THREE.Mesh;
   saplingScale: number;
+  baseY: number;
+  grownSapling: THREE.Object3D | null;
+  ventSteam: THREE.Object3D | null;
 }
 
 interface ClueNode {
   def: FieldClueDefinition;
   group: THREE.Group;
   ring: THREE.Mesh;
+  clueWave: THREE.Object3D | null;
 }
 
 interface SampleNode {
   def: SampleNodeDefinition;
   group: THREE.Group;
   ring: THREE.Mesh;
+  sampleOrb: THREE.Object3D | null;
 }
 
 interface RescueNode {
@@ -292,8 +302,8 @@ export class WorldEngine {
   private rimLight!: THREE.DirectionalLight;
   private waterMesh!: THREE.Mesh;
   private coastWaterMesh!: THREE.Mesh;
-  private waterMat!: THREE.MeshPhysicalMaterial;
-  private springMat: THREE.MeshPhysicalMaterial | null = null;
+  private waterMat!: THREE.MeshStandardMaterial;
+  private springMat: THREE.MeshStandardMaterial | null = null;
   private splashPoints: THREE.Points | null = null;
   private splashPositions: Float32Array | null = null;
   private splashVelocities: Float32Array | null = null;
@@ -332,6 +342,49 @@ export class WorldEngine {
   private craftedRemedies = new Set<string>();
   private healedAnimals = new Set<string>();
   private solvedTrophicLinks = new Set<string>();
+
+  private cachedDiscoveredSpecies: string[] = [];
+  private cachedCompletedInteractables: string[] = [];
+  private cachedCompletedMissions: string[] = [];
+  private cachedDiscoveredClues: string[] = [];
+  private cachedCollectedSamples: string[] = [];
+  private cachedAnalyzedSamples: string[] = [];
+  private cachedCraftedRemedies: string[] = [];
+  private cachedHealedAnimals: string[] = [];
+  private cachedSolvedTrophicLinks: string[] = [];
+  private cachedCameraTraps: CameraTrapState[] = [];
+  private cachedUnlockedTools: EquipmentId[] = ['scanner', 'sampler'];
+  private cameraTrapsDirty = true;
+  private unlockedToolsDirty = true;
+  private cachedPraderaRestored = false;
+  private cachedCanonRestored = false;
+  private lastEmittedState: {
+    playerX: number;
+    playerZ: number;
+    playerAltitude: number;
+    cameraYaw: number;
+    biome: BiomeId;
+    noiseLevel: number;
+    windDeg: number;
+    scentExposed: boolean;
+    alertedSpeciesName: string | null;
+    disturbance: number;
+    nearbyKey: string;
+    scanProgress: number;
+    isScanning: boolean;
+    trackedDist: number;
+    trackedBearing: number;
+    progressVersion: number;
+    equippedTool: EquipmentId;
+    binocularsActive: boolean;
+    droneActive: boolean;
+    isCrouching: boolean;
+    timeOfDay: TimeOfDay;
+    weather: WeatherType;
+    autoCycle: boolean;
+    postRainActive: boolean;
+  } | null = null;
+  private progressVersion = 0;
 
   private timeOfDay: TimeOfDay = 'mediodia';
   private weather: WeatherType = 'despejado';
@@ -492,6 +545,7 @@ export class WorldEngine {
       this.callbacks.onContextLost(false);
     };
 
+    this.refreshBiomeRestorationCache();
     this.initRenderer();
     this.initScene();
     this.buildWorld();
@@ -535,7 +589,7 @@ export class WorldEngine {
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
     this.renderer.toneMappingExposure = 1.08;
-    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 2));
+    this.renderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio, 1.5));
     this.renderer.shadowMap.enabled = !this.isSoftwareGl;
     this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
 
@@ -602,11 +656,11 @@ export class WorldEngine {
     const height = this.container.clientHeight || window.innerHeight;
 
     this.composer = new EffectComposer(this.renderer);
-    this.composer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    this.composer.setPixelRatio(Math.min(window.devicePixelRatio, 1.5));
     this.composer.addPass(new RenderPass(this.scene, this.camera));
 
     this.bloomPass = new UnrealBloomPass(
-      new THREE.Vector2(width, height),
+      new THREE.Vector2(Math.max(1, Math.floor(width / 2)), Math.max(1, Math.floor(height / 2))),
       0.24, // subtle strength
       0.45, // radius
       0.92, // high threshold so only emissive beacons, sun & bioluminescence glow
@@ -696,7 +750,7 @@ export class WorldEngine {
     this.skyDome = new THREE.Mesh(skyGeo, this.skyMat);
     this.scene.add(this.skyDome);
 
-    // High-altitude soft stylized clouds drifting overhead
+    // High-altitude soft stylized clouds drifting overhead (single instanced draw call)
     this.cloudsGroup = new THREE.Group();
     const cloudMat = new THREE.MeshStandardMaterial({
       color: 0xffffff,
@@ -705,19 +759,27 @@ export class WorldEngine {
       transparent: true,
       opacity: 0.78,
     });
+    const puffGeo = new THREE.DodecahedronGeometry(1, 1);
+    const puffMesh = new THREE.InstancedMesh(puffGeo, cloudMat, 16 * 3);
+    const puffDummy = new THREE.Object3D();
+    let puffIdx = 0;
     for (let i = 0; i < 16; i++) {
-      const cluster = new THREE.Group();
       const angle = (i / 16) * Math.PI * 2;
       const rad = 45 + (i % 4) * 28;
-      cluster.position.set(Math.cos(angle) * rad, 46 + (i % 3) * 6, Math.sin(angle) * rad);
+      const cx = Math.cos(angle) * rad;
+      const cy = 46 + (i % 3) * 6;
+      const cz = Math.sin(angle) * rad;
       for (let p = 0; p < 3; p++) {
-        const puff = new THREE.Mesh(new THREE.DodecahedronGeometry(4.5 + (p === 1 ? 2.2 : 0), 1), cloudMat);
-        puff.scale.set(1.6, 0.52, 1.15);
-        puff.position.set((p - 1) * 4.8, p === 1 ? 0.9 : 0, (p % 2) * 1.8);
-        cluster.add(puff);
+        const baseR = 4.5 + (p === 1 ? 2.2 : 0);
+        puffDummy.position.set(cx + (p - 1) * 4.8, cy + (p === 1 ? 0.9 : 0), cz + (p % 2) * 1.8);
+        puffDummy.scale.set(1.6 * baseR, 0.52 * baseR, 1.15 * baseR);
+        puffDummy.updateMatrix();
+        puffMesh.setMatrixAt(puffIdx++, puffDummy.matrix);
       }
-      this.cloudsGroup.add(cluster);
     }
+    puffMesh.instanceMatrix.needsUpdate = true;
+    puffMesh.computeBoundingSphere();
+    this.cloudsGroup.add(puffMesh);
     this.scene.add(this.cloudsGroup);
   }
 
@@ -807,7 +869,7 @@ export class WorldEngine {
 
   private buildWater() {
     const isCleaned = this.isWetlandCleaned();
-    const attachWaterShader = (mat: THREE.MeshPhysicalMaterial, waveScale: number) => {
+    const attachWaterShader = (mat: THREE.MeshStandardMaterial, waveScale: number) => {
       mat.onBeforeCompile = (shader) => {
         shader.uniforms.uTime = { value: 0 };
         shader.uniforms.uPlayerWater = { value: new THREE.Vector4(0, 0, 0, 0) };
@@ -850,12 +912,11 @@ export class WorldEngine {
       };
     };
 
-    this.waterMat = new THREE.MeshPhysicalMaterial({
+    this.waterMat = new THREE.MeshStandardMaterial({
       color: isCleaned ? 0x168a94 : 0x38665c,
-      roughness: 0.08,
-      metalness: 0.05,
-      clearcoat: 1.0,
-      clearcoatRoughness: 0.06,
+      roughness: 0.12,
+      metalness: 0.08,
+      envMapIntensity: 1.25,
       transparent: true,
       opacity: isCleaned ? 0.74 : 0.84,
       depthWrite: false,
@@ -863,7 +924,7 @@ export class WorldEngine {
     attachWaterShader(this.waterMat, 1.0);
 
     // Wetland Lagoon water
-    const lagoonGeo = new THREE.PlaneGeometry(92, 92, 60, 60);
+    const lagoonGeo = new THREE.PlaneGeometry(92, 92, 52, 52);
     lagoonGeo.rotateX(-Math.PI / 2);
     this.waterMesh = new THREE.Mesh(lagoonGeo, this.waterMat);
     this.waterMesh.position.set(LAKE_CENTER_X + 6, WATER_LEVEL, LAKE_CENTER_Z - 6);
@@ -871,22 +932,23 @@ export class WorldEngine {
     this.scene.add(this.waterMesh);
 
     // Coastal Western Ocean water (extends seamlessly to shoreline)
-    const coastGeo = new THREE.PlaneGeometry(142, 260, 54, 68);
+    const coastGeo = new THREE.PlaneGeometry(142, 260, 36, 48);
     coastGeo.rotateX(-Math.PI / 2);
     this.coastWaterMesh = new THREE.Mesh(coastGeo, this.waterMat);
     this.coastWaterMesh.position.set(-138, WATER_LEVEL, 0);
-    this.coastWaterMesh.receiveShadow = true;
+    this.coastWaterMesh.receiveShadow = false;
     this.scene.add(this.coastWaterMesh);
 
     // Canyon Hot Spring Pool
     const springGeo = new THREE.CircleGeometry(10.5, 28);
     springGeo.rotateX(-Math.PI / 2);
-    this.springMat = new THREE.MeshPhysicalMaterial({
+    this.springMat = new THREE.MeshStandardMaterial({
       color: 0x38bdf8,
       emissive: 0x0284c7,
       emissiveIntensity: 0.22,
-      roughness: 0.06,
-      clearcoat: 1.0,
+      roughness: 0.1,
+      metalness: 0.08,
+      envMapIntensity: 1.2,
       transparent: true,
       opacity: 0.78,
       depthWrite: false,
@@ -1313,7 +1375,7 @@ export class WorldEngine {
       this.obstacles.push({ x: fx, z: fz, r: 0.95 });
     }
 
-    // 4. Spiral Trail Marker Cairns guiding players all the way up to the crater
+    // 4. Spiral Trail Marker Cairns guiding players all the way up to the crater (instanced)
     const stoneMat = new THREE.MeshStandardMaterial({ map: this.textures.basaltStone, roughness: 0.88 });
     const lanternMat = new THREE.MeshStandardMaterial({
       color: 0xfbbf24,
@@ -1321,6 +1383,12 @@ export class WorldEngine {
       emissiveIntensity: 1.3,
       roughness: 0.25,
     });
+    const cairnBaseGeo = new THREE.DodecahedronGeometry(0.45, 0);
+    const cairnBeaconGeo = new THREE.OctahedronGeometry(0.22, 0);
+    const cairnBases = new THREE.InstancedMesh(cairnBaseGeo, stoneMat, 8);
+    const cairnBeacons = new THREE.InstancedMesh(cairnBeaconGeo, lanternMat, 8);
+    cairnBases.castShadow = true;
+    const cairnDummy = new THREE.Object3D();
     for (let step = 0; step < 8; step++) {
       const t = 0.08 + step * 0.115;
       const r = 42 - t * (42 - 9.5);
@@ -1329,16 +1397,19 @@ export class WorldEngine {
       const cz = VOLCANO_CENTER_Z + Math.sin(ang) * (r + 1.8);
       const cy = groundHeightAt(cx, cz);
 
-      const cairn = new THREE.Group();
-      const baseRock = new THREE.Mesh(new THREE.DodecahedronGeometry(0.45, 0), stoneMat);
-      baseRock.position.y = 0.28;
-      baseRock.castShadow = true;
-      const beacon = new THREE.Mesh(new THREE.OctahedronGeometry(0.22, 0), lanternMat);
-      beacon.position.y = 0.82;
-      cairn.add(baseRock, beacon);
-      cairn.position.set(cx, cy, cz);
-      this.scene.add(cairn);
+      cairnDummy.position.set(cx, cy + 0.28, cz);
+      cairnDummy.updateMatrix();
+      cairnBases.setMatrixAt(step, cairnDummy.matrix);
+
+      cairnDummy.position.set(cx, cy + 0.82, cz);
+      cairnDummy.updateMatrix();
+      cairnBeacons.setMatrixAt(step, cairnDummy.matrix);
     }
+    cairnBases.instanceMatrix.needsUpdate = true;
+    cairnBeacons.instanceMatrix.needsUpdate = true;
+    cairnBases.computeBoundingSphere();
+    cairnBeacons.computeBoundingSphere();
+    this.scene.add(cairnBases, cairnBeacons);
   }
 
   private buildExplorer() {
@@ -1347,6 +1418,11 @@ export class WorldEngine {
   }
 
   private buildSpecies() {
+    const sharedRingGeo = new THREE.RingGeometry(0.88, 1.06, 28);
+    sharedRingGeo.rotateX(-Math.PI / 2);
+    const sharedHitGeo = new THREE.SphereGeometry(1.45, 8, 8);
+    const sharedHitMat = new THREE.MeshBasicMaterial({ visible: false });
+
     for (let i = 0; i < SPECIES_CATALOG.length; i++) {
       const def = SPECIES_CATALOG[i];
       const group = createSpeciesModel(def.id, this.textures);
@@ -1363,8 +1439,6 @@ export class WorldEngine {
       group.userData.targetId = def.id;
 
       const isDiscovered = this.discoveredSet.has(def.id);
-      const ringGeo = new THREE.RingGeometry(0.88, 1.06, 28);
-      ringGeo.rotateX(-Math.PI / 2);
       const ringMat = new THREE.MeshBasicMaterial({
         color: isDiscovered ? 0x34d399 : 0xfbbf24,
         transparent: true,
@@ -1372,14 +1446,11 @@ export class WorldEngine {
         side: THREE.DoubleSide,
         depthWrite: false,
       });
-      const ring = new THREE.Mesh(ringGeo, ringMat);
+      const ring = new THREE.Mesh(sharedRingGeo, ringMat);
       ring.position.set(0, -(def.yOffset ?? 0) + 0.08, 0);
       group.add(ring);
 
-      const hitProxy = new THREE.Mesh(
-        new THREE.SphereGeometry(1.45, 8, 8),
-        new THREE.MeshBasicMaterial({ visible: false }),
-      );
+      const hitProxy = new THREE.Mesh(sharedHitGeo, sharedHitMat);
       hitProxy.position.y = 0.75;
       hitProxy.userData.targetType = 'species';
       hitProxy.userData.targetId = def.id;
@@ -1421,11 +1492,17 @@ export class WorldEngine {
         fleeOffsetX: 0,
         fleeOffsetZ: 0,
         lastCallTime: -10,
+        animatedPart: group.getObjectByName('animatedPart') ?? null,
       });
     }
   }
 
   private buildInteractables() {
+    const sharedRingGeo = new THREE.RingGeometry(0.95, 1.14, 28);
+    sharedRingGeo.rotateX(-Math.PI / 2);
+    const sharedHitGeo = new THREE.SphereGeometry(1.45, 8, 8);
+    const sharedHitMat = new THREE.MeshBasicMaterial({ visible: false });
+
     for (const def of MISSION_INTERACTABLES) {
       const done = this.completedInteractables.has(def.id);
       const group = createMissionPropModel(def.kind, this.textures);
@@ -1436,19 +1513,17 @@ export class WorldEngine {
         group.visible = false;
       }
 
-      if (def.kind === 'sapling_plot' && done) {
-        const sapling = group.getObjectByName('grownSapling');
-        if (sapling) {
-          sapling.visible = true;
-          sapling.scale.setScalar(1);
-        }
+      const grownSapling = def.kind === 'sapling_plot' ? group.getObjectByName('grownSapling') ?? null : null;
+      if (grownSapling && done) {
+        grownSapling.visible = true;
+        grownSapling.scale.setScalar(1);
       }
 
+      const ventSteam = def.kind === 'geothermal_vent' ? group.getObjectByName('ventSteam') ?? null : null;
       if (def.kind === 'geothermal_vent' && done) {
         const plug = group.getObjectByName('ventPlug');
-        const steam = group.getObjectByName('ventSteam');
         if (plug) plug.visible = false;
-        if (steam) steam.visible = true;
+        if (ventSteam) ventSteam.visible = true;
       }
 
       if (def.kind === 'sensor' && done) {
@@ -1467,8 +1542,6 @@ export class WorldEngine {
         }
       }
 
-      const ringGeo = new THREE.RingGeometry(0.95, 1.14, 28);
-      ringGeo.rotateX(-Math.PI / 2);
       const ringMat = new THREE.MeshBasicMaterial({
         color: done ? 0x34d399 : 0x38bdf8,
         transparent: true,
@@ -1476,15 +1549,12 @@ export class WorldEngine {
         side: THREE.DoubleSide,
         depthWrite: false,
       });
-      const ring = new THREE.Mesh(ringGeo, ringMat);
+      const ring = new THREE.Mesh(sharedRingGeo, ringMat);
       ring.position.y = 0.09;
       if ((def.kind === 'debris' || def.kind === 'ghost_net') && done) ring.visible = false;
       group.add(ring);
 
-      const hitProxy = new THREE.Mesh(
-        new THREE.SphereGeometry(1.45, 8, 8),
-        new THREE.MeshBasicMaterial({ visible: false }),
-      );
+      const hitProxy = new THREE.Mesh(sharedHitGeo, sharedHitMat);
       hitProxy.position.y = 0.8;
       hitProxy.userData.targetType = 'interactable';
       hitProxy.userData.targetId = def.id;
@@ -1497,6 +1567,9 @@ export class WorldEngine {
         group,
         ring,
         saplingScale: done ? 1 : 0.001,
+        baseY: y,
+        grownSapling,
+        ventSteam,
       });
     }
   }
@@ -1532,14 +1605,17 @@ export class WorldEngine {
   }
 
   private buildClues() {
+    const sharedRingGeo = new THREE.RingGeometry(0.62, 0.78, 22);
+    sharedRingGeo.rotateX(-Math.PI / 2);
+    const sharedHitGeo = new THREE.SphereGeometry(1.2, 8, 8);
+    const sharedHitMat = new THREE.MeshBasicMaterial({ visible: false });
+
     for (const def of FIELD_CLUES) {
       const done = this.discoveredClues.has(def.id);
       const group = createClueModel(def.clueType, this.textures);
       const y = Math.max(groundHeightAt(def.position[0], def.position[1]), WATER_LEVEL + 0.02);
       group.position.set(def.position[0], y, def.position[1]);
 
-      const ringGeo = new THREE.RingGeometry(0.62, 0.78, 22);
-      ringGeo.rotateX(-Math.PI / 2);
       const ringMat = new THREE.MeshBasicMaterial({
         color: done ? 0x34d399 : 0xf59e0b,
         transparent: true,
@@ -1547,14 +1623,11 @@ export class WorldEngine {
         side: THREE.DoubleSide,
         depthWrite: false,
       });
-      const ring = new THREE.Mesh(ringGeo, ringMat);
+      const ring = new THREE.Mesh(sharedRingGeo, ringMat);
       ring.position.y = 0.07;
       group.add(ring);
 
-      const hitProxy = new THREE.Mesh(
-        new THREE.SphereGeometry(1.2, 8, 8),
-        new THREE.MeshBasicMaterial({ visible: false }),
-      );
+      const hitProxy = new THREE.Mesh(sharedHitGeo, sharedHitMat);
       hitProxy.position.y = 0.4;
       hitProxy.userData.targetType = 'clue';
       hitProxy.userData.targetId = def.id;
@@ -1562,11 +1635,21 @@ export class WorldEngine {
       this.clickableTargets.push(hitProxy);
 
       this.scene.add(group);
-      this.clueNodes.push({ def, group, ring });
+      this.clueNodes.push({
+        def,
+        group,
+        ring,
+        clueWave: group.getObjectByName('clueWave') ?? null,
+      });
     }
   }
 
   private buildSamples() {
+    const sharedRingGeo = new THREE.RingGeometry(0.68, 0.86, 22);
+    sharedRingGeo.rotateX(-Math.PI / 2);
+    const sharedHitGeo = new THREE.SphereGeometry(1.25, 8, 8);
+    const sharedHitMat = new THREE.MeshBasicMaterial({ visible: false });
+
     for (const def of SAMPLE_NODES) {
       const collected = this.collectedSamples.has(def.id);
       const group = createSampleNodeModel(def.sampleType, this.textures);
@@ -1574,8 +1657,6 @@ export class WorldEngine {
       group.position.set(def.position[0], y, def.position[1]);
       if (collected) group.visible = false;
 
-      const ringGeo = new THREE.RingGeometry(0.68, 0.86, 22);
-      ringGeo.rotateX(-Math.PI / 2);
       const ringMat = new THREE.MeshBasicMaterial({
         color: 0xa855f7,
         transparent: true,
@@ -1583,14 +1664,11 @@ export class WorldEngine {
         side: THREE.DoubleSide,
         depthWrite: false,
       });
-      const ring = new THREE.Mesh(ringGeo, ringMat);
+      const ring = new THREE.Mesh(sharedRingGeo, ringMat);
       ring.position.y = 0.07;
       group.add(ring);
 
-      const hitProxy = new THREE.Mesh(
-        new THREE.SphereGeometry(1.25, 8, 8),
-        new THREE.MeshBasicMaterial({ visible: false }),
-      );
+      const hitProxy = new THREE.Mesh(sharedHitGeo, sharedHitMat);
       hitProxy.position.y = 0.5;
       hitProxy.userData.targetType = 'sample';
       hitProxy.userData.targetId = def.id;
@@ -1598,7 +1676,12 @@ export class WorldEngine {
       this.clickableTargets.push(hitProxy);
 
       this.scene.add(group);
-      this.sampleNodes.push({ def, group, ring });
+      this.sampleNodes.push({
+        def,
+        group,
+        ring,
+        sampleOrb: group.getObjectByName('sampleOrb') ?? null,
+      });
     }
   }
 
@@ -1671,6 +1754,7 @@ export class WorldEngine {
     group.rotation.y = this.playerYaw;
     this.scene.add(group);
     this.cameraTrapNodes.push({ state: trap, group });
+    this.cameraTrapsDirty = true;
   }
 
   private bindEvents() {
@@ -1698,7 +1782,10 @@ export class WorldEngine {
       this.composer.setSize(width, height);
     }
     if (this.bloomPass) {
-      this.bloomPass.resolution.set(width, height);
+      this.bloomPass.resolution.set(
+        Math.max(1, Math.floor(width / 2)),
+        Math.max(1, Math.floor(height / 2)),
+      );
     }
   }
 
@@ -1859,18 +1946,26 @@ export class WorldEngine {
   }
 
   public getUnlockedTools(): EquipmentId[] {
-    const unlocked: EquipmentId[] = ['scanner', 'sampler'];
-    if (this.discoveredSet.size >= 2) unlocked.push('binoculars');
-    if (this.discoveredSet.size >= 4 || this.completedMissions.has('m1_primeros_pasos')) {
-      unlocked.push('camera_trap');
+    if (
+      this.unlockedToolsDirty ||
+      this.cachedDiscoveredSpecies.length !== this.discoveredSet.size ||
+      this.cachedCompletedMissions.length !== this.completedMissions.size
+    ) {
+      const unlocked: EquipmentId[] = ['scanner', 'sampler'];
+      if (this.discoveredSet.size >= 2) unlocked.push('binoculars');
+      if (this.discoveredSet.size >= 4 || this.completedMissions.has('m1_primeros_pasos')) {
+        unlocked.push('camera_trap');
+      }
+      if (this.discoveredSet.size >= 7 || this.completedMissions.has('m2_humedal')) {
+        unlocked.push('diving_suit');
+      }
+      if (this.discoveredSet.size >= 10 || this.completedMissions.size >= 3) {
+        unlocked.push('drone');
+      }
+      this.cachedUnlockedTools = unlocked;
+      this.unlockedToolsDirty = false;
     }
-    if (this.discoveredSet.size >= 7 || this.completedMissions.has('m2_humedal')) {
-      unlocked.push('diving_suit');
-    }
-    if (this.discoveredSet.size >= 10 || this.completedMissions.size >= 3) {
-      unlocked.push('drone');
-    }
-    return unlocked;
+    return this.cachedUnlockedTools;
   }
 
   private hasUnlockedTool(tool: EquipmentId): boolean {
@@ -1948,6 +2043,7 @@ export class WorldEngine {
       if (oldest) {
         this.scene.remove(oldest.group);
       }
+      this.cameraTrapsDirty = true;
     }
     this.spawnCameraTrapMesh(trap);
     soundEngine.playCameraShutter();
@@ -1960,6 +2056,7 @@ export class WorldEngine {
     if (idx >= 0) {
       this.scene.remove(this.cameraTrapNodes[idx].group);
       this.cameraTrapNodes.splice(idx, 1);
+      this.cameraTrapsDirty = true;
       this.emitSnapshot(true);
     }
   }
@@ -2241,14 +2338,10 @@ export class WorldEngine {
 
   private isBiomeRestoredForSpecies(biome: BiomeId): boolean {
     if (biome === 'pradera') {
-      const weeds = MISSION_INTERACTABLES.filter((i) => i.kind === 'invasive_weed');
-      const cleared = weeds.filter((w) => this.completedInteractables.has(w.id)).length;
-      return cleared >= 3;
+      return this.cachedPraderaRestored;
     }
     if (biome === 'canon') {
-      const vents = MISSION_INTERACTABLES.filter((i) => i.kind === 'geothermal_vent');
-      const cleared = vents.filter((v) => this.completedInteractables.has(v.id)).length;
-      return cleared >= 2;
+      return this.cachedCanonRestored;
     }
     return true;
   }
@@ -2548,8 +2641,10 @@ export class WorldEngine {
       this.splashLifetimes
     ) {
       const total = this.splashAges.length;
+      let splashDirty = false;
       for (let i = 0; i < total; i++) {
         if (this.splashAges[i] < this.splashLifetimes[i]) {
+          splashDirty = true;
           this.splashAges[i] += delta;
           if (this.splashAges[i] >= this.splashLifetimes[i]) {
             this.splashPositions[i * 3 + 1] = -999;
@@ -2561,8 +2656,10 @@ export class WorldEngine {
           }
         }
       }
-      const posAttr = this.splashPoints.geometry.attributes.position as THREE.BufferAttribute;
-      posAttr.needsUpdate = true;
+      if (splashDirty) {
+        const posAttr = this.splashPoints.geometry.attributes.position as THREE.BufferAttribute;
+        posAttr.needsUpdate = true;
+      }
     }
 
     for (const r of this.rippleRings) {
@@ -2694,11 +2791,14 @@ export class WorldEngine {
       }
 
       for (const obs of this.obstacles) {
-        const dx = resolvedX - obs.x;
-        const dz = resolvedZ - obs.z;
-        const dist = Math.hypot(dx, dz);
         const minD = obs.r + 0.45;
-        if (dist < minD && dist > 0.001) {
+        const dx = resolvedX - obs.x;
+        if (dx > minD || dx < -minD) continue;
+        const dz = resolvedZ - obs.z;
+        if (dz > minD || dz < -minD) continue;
+        const distSq = dx * dx + dz * dz;
+        if (distSq < minD * minD && distSq > 0.000001) {
+          const dist = Math.sqrt(distSq);
           resolvedX = obs.x + (dx / dist) * minD;
           resolvedZ = obs.z + (dz / dist) * minD;
         }
@@ -3046,6 +3146,7 @@ export class WorldEngine {
           if (dist < 14 && !this.getSpeciesBlockedReason(node)) {
             this.discoveredSet.add(node.def.id);
             trap.state.capturedSpeciesIds.push(node.def.id);
+            this.cameraTrapsDirty = true;
             if (node.ring.material instanceof THREE.MeshBasicMaterial) {
               node.ring.material.color.setHex(0x34d399);
               node.ring.material.opacity = 0.25;
@@ -3274,8 +3375,8 @@ export class WorldEngine {
             node.group.rotation.y = node.heading;
           }
 
-          // Animate articulated rig synced strictly to distance moved so feet never skate
-          if (rig) {
+          // Animate articulated rig synced strictly to distance moved so feet never skate (skip fine joints when far)
+          if (rig && distPlayer < 52) {
             if (rig.kind === 'quadruped') {
               const isDeer = node.def.id === 'venado_cola_blanca';
               node.walkPhase += distMoved * (isDeer ? 3.9 : 5.6);
@@ -3381,8 +3482,8 @@ export class WorldEngine {
           }
         }
 
-        // Align grounded animals with local terrain slope so paws/claws stay flush on hillsides
-        if (rig && rig.kind !== 'butterfly' && rig.kind !== 'wader' && rig.kind !== 'hop') {
+        // Align grounded animals with local terrain slope so paws/claws stay flush on hillsides (skip when far)
+        if (rig && distPlayer < 52 && rig.kind !== 'butterfly' && rig.kind !== 'wader' && rig.kind !== 'hop') {
           const sinH = Math.sin(node.heading);
           const cosH = Math.cos(node.heading);
           const probe = 0.36;
@@ -3406,9 +3507,9 @@ export class WorldEngine {
           (node.def.id === 'mariposa_monarca' || node.def.id === 'colibri_esmeralda'
             ? Math.sin(t * 2.8) * 0.42
             : 0);
-      } else {
+      } else if (distPlayer < 52) {
         // Stationary species subtle ambient life
-        const part = node.group.getObjectByName('animatedPart');
+        const part = node.animatedPart;
         if (part) {
           if (
             node.def.id === 'buho_nival' ||
@@ -3434,7 +3535,7 @@ export class WorldEngine {
     this.alertedSpeciesName = highestAlertName;
 
     for (const cNode of this.clueNodes) {
-      const wave = cNode.group.getObjectByName('clueWave');
+      const wave = cNode.clueWave;
       if (wave) {
         const sc = 0.8 + ((elapsed * 1.6) % 1) * 0.8;
         wave.scale.set(sc, sc, 1);
@@ -3443,7 +3544,7 @@ export class WorldEngine {
 
     for (const sNode of this.sampleNodes) {
       if (sNode.group.visible) {
-        const orb = sNode.group.getObjectByName('sampleOrb');
+        const orb = sNode.sampleOrb;
         if (orb) {
           orb.position.y = 0.44 + Math.sin(elapsed * 2.6 + sNode.def.position[0]) * 0.05;
           orb.rotation.y = elapsed * 1.1;
@@ -3453,17 +3554,15 @@ export class WorldEngine {
 
     for (const node of this.interactableNodes) {
       if (node.def.kind === 'sapling_plot' && this.completedInteractables.has(node.def.id)) {
-        const sapling = node.group.getObjectByName('grownSapling');
+        const sapling = node.grownSapling;
         if (sapling && node.saplingScale < 0.999) {
           node.saplingScale = THREE.MathUtils.damp(node.saplingScale, 1.0, 5.5, delta);
           sapling.scale.setScalar(node.saplingScale);
         }
       } else if ((node.def.kind === 'debris' || node.def.kind === 'ghost_net') && node.group.visible) {
-        node.group.position.y =
-          Math.max(groundHeightAt(node.def.position[0], node.def.position[1]), WATER_LEVEL - 0.05) +
-          Math.sin(elapsed * 2.0 + node.def.position[0]) * 0.04;
+        node.group.position.y = node.baseY + Math.sin(elapsed * 2.0 + node.def.position[0]) * 0.04;
       } else if (node.def.kind === 'geothermal_vent' && this.completedInteractables.has(node.def.id)) {
-        const steam = node.group.getObjectByName('ventSteam');
+        const steam = node.ventSteam;
         if (steam) {
           steam.scale.y = 0.85 + Math.sin(elapsed * 4.2 + node.def.position[0]) * 0.2;
         }
@@ -3504,8 +3603,8 @@ export class WorldEngine {
     if (isRain) _targetColorA.multiplyScalar(0.65);
     this.skyMat.uniforms.uZenithColor.value.lerp(_targetColorA, Math.min(1, delta * 2.5));
     _targetColorB.setHex(preset.horizonColor);
-    if (isRain) _targetColorB.lerp(new THREE.Color(0x526370), 0.45);
-    if (isFog) _targetColorB.lerp(new THREE.Color(0xc4d0d6), 0.38);
+    if (isRain) _targetColorB.lerp(_rainSkyColor, 0.45);
+    if (isFog) _targetColorB.lerp(_fogSkyColor, 0.38);
     this.skyMat.uniforms.uHorizonColor.value.lerp(_targetColorB, Math.min(1, delta * 2.5));
     _targetColorA.setHex(preset.sunColor);
     this.skyMat.uniforms.uSunColor.value.lerp(_targetColorA, Math.min(1, delta * 2.5));
@@ -3525,8 +3624,8 @@ export class WorldEngine {
     }
     if (this.scene.fog instanceof THREE.FogExp2) {
       _targetColorB.setHex(preset.fogColor);
-      if (isRain) _targetColorB.lerp(new THREE.Color(0x475569), 0.45);
-      if (isFog) _targetColorB.lerp(new THREE.Color(0xcbd5e1), 0.4);
+      if (isRain) _targetColorB.lerp(_rainFogColor, 0.45);
+      if (isFog) _targetColorB.lerp(_fogFogColor, 0.4);
       this.scene.fog.color.lerp(_targetColorB, Math.min(1, delta * 2.5));
       this.scene.fog.density = THREE.MathUtils.damp(this.scene.fog.density, targetFogDensity, 2.5, delta);
     }
@@ -3721,9 +3820,165 @@ export class WorldEngine {
     this.camera.lookAt(this.currentLookAt);
   }
 
-  private emitSnapshot(_force: boolean) {
+  private syncProgressCaches() {
+    let changed = false;
+    if (this.cachedDiscoveredSpecies.length !== this.discoveredSet.size) {
+      this.cachedDiscoveredSpecies = Array.from(this.discoveredSet);
+      this.unlockedToolsDirty = true;
+      changed = true;
+    }
+    if (this.cachedCompletedInteractables.length !== this.completedInteractables.size) {
+      this.cachedCompletedInteractables = Array.from(this.completedInteractables);
+      this.refreshBiomeRestorationCache();
+      changed = true;
+    }
+    if (this.cachedCompletedMissions.length !== this.completedMissions.size) {
+      this.cachedCompletedMissions = Array.from(this.completedMissions);
+      this.unlockedToolsDirty = true;
+      changed = true;
+    }
+    if (this.cachedDiscoveredClues.length !== this.discoveredClues.size) {
+      this.cachedDiscoveredClues = Array.from(this.discoveredClues);
+      changed = true;
+    }
+    if (this.cachedCollectedSamples.length !== this.collectedSamples.size) {
+      this.cachedCollectedSamples = Array.from(this.collectedSamples);
+      changed = true;
+    }
+    if (this.cachedAnalyzedSamples.length !== this.analyzedSamples.size) {
+      this.cachedAnalyzedSamples = Array.from(this.analyzedSamples);
+      changed = true;
+    }
+    if (this.cachedCraftedRemedies.length !== this.craftedRemedies.size) {
+      this.cachedCraftedRemedies = Array.from(this.craftedRemedies);
+      changed = true;
+    }
+    if (this.cachedHealedAnimals.length !== this.healedAnimals.size) {
+      this.cachedHealedAnimals = Array.from(this.healedAnimals);
+      changed = true;
+    }
+    if (this.cachedSolvedTrophicLinks.length !== this.solvedTrophicLinks.size) {
+      this.cachedSolvedTrophicLinks = Array.from(this.solvedTrophicLinks);
+      changed = true;
+    }
+    if (this.cameraTrapsDirty) {
+      this.cachedCameraTraps = this.cameraTrapNodes.map((n) => ({
+        ...n.state,
+        capturedSpeciesIds: [...n.state.capturedSpeciesIds],
+      }));
+      this.cameraTrapsDirty = false;
+      changed = true;
+    }
+    if (changed) {
+      this.progressVersion++;
+    }
+  }
+
+  private refreshBiomeRestorationCache() {
+    let praderaCleared = 0;
+    let canonCleared = 0;
+    for (const item of MISSION_INTERACTABLES) {
+      if (item.kind === 'invasive_weed' && this.completedInteractables.has(item.id)) {
+        praderaCleared++;
+      } else if (item.kind === 'geothermal_vent' && this.completedInteractables.has(item.id)) {
+        canonCleared++;
+      }
+    }
+    this.cachedPraderaRestored = praderaCleared >= 3;
+    this.cachedCanonRestored = canonCleared >= 2;
+  }
+
+  private emitSnapshot(force: boolean) {
+    this.syncProgressCaches();
+
     const biome: BiomeId = getBiomeAt(this.playerPos.x, this.playerPos.z);
     const nearbyTarget = this.findNearbyTarget();
+    const playerAltitude = Math.max(0, Math.round((this.playerPos.y - WATER_LEVEL) * 99.8));
+    const noiseLevel = Math.round(this.noiseLevel);
+    const windDeg = Math.round((this.windAngleRad * 180) / Math.PI);
+    const disturbance = Math.round(this.biomeDisturbance[biome] || 0);
+    const postRainActive = this.weather === 'lluvia' || this.postRainTimer > 0;
+    const nearbyKey = nearbyTarget
+      ? `${nearbyTarget.type}:${nearbyTarget.id}:${nearbyTarget.alreadyDone ? 1 : 0}:${nearbyTarget.blockedReason ?? ''}`
+      : '';
+
+    let trackedInfo: WorldSnapshot['trackedTarget'] = null;
+    let trackedDist = -1;
+    let trackedBearing = 0;
+    if (this.trackedTarget) {
+      const dx = this.trackedTarget.x - this.playerPos.x;
+      const dz = this.trackedTarget.z - this.playerPos.z;
+      const dist = Math.hypot(dx, dz);
+      const worldAngle = Math.atan2(dx, -dz);
+      trackedDist = Math.round(dist);
+      trackedBearing = worldAngle + this.camYaw;
+      trackedInfo = {
+        label: this.trackedTarget.label,
+        x: this.trackedTarget.x,
+        z: this.trackedTarget.z,
+        distance: dist,
+        bearingRad: trackedBearing,
+      };
+    }
+
+    const prev = this.lastEmittedState;
+    if (
+      !force &&
+      prev &&
+      Math.abs(this.playerPos.x - prev.playerX) < 0.02 &&
+      Math.abs(this.playerPos.z - prev.playerZ) < 0.02 &&
+      prev.playerAltitude === playerAltitude &&
+      Math.abs(this.camYaw - prev.cameraYaw) < 0.004 &&
+      prev.biome === biome &&
+      prev.noiseLevel === noiseLevel &&
+      prev.windDeg === windDeg &&
+      prev.scentExposed === this.scentExposed &&
+      prev.alertedSpeciesName === this.alertedSpeciesName &&
+      prev.disturbance === disturbance &&
+      prev.nearbyKey === nearbyKey &&
+      Math.abs(this.scanProgress - prev.scanProgress) < 0.01 &&
+      prev.isScanning === (this.activeScanId !== null) &&
+      prev.trackedDist === trackedDist &&
+      Math.abs(trackedBearing - prev.trackedBearing) < 0.01 &&
+      prev.progressVersion === this.progressVersion &&
+      prev.equippedTool === this.equippedTool &&
+      prev.binocularsActive === this.binocularsActive &&
+      prev.droneActive === this.droneActive &&
+      prev.isCrouching === this.isCrouching &&
+      prev.timeOfDay === this.timeOfDay &&
+      prev.weather === this.weather &&
+      prev.autoCycle === this.autoCycle &&
+      prev.postRainActive === postRainActive
+    ) {
+      return;
+    }
+
+    this.lastEmittedState = {
+      playerX: this.playerPos.x,
+      playerZ: this.playerPos.z,
+      playerAltitude,
+      cameraYaw: this.camYaw,
+      biome,
+      noiseLevel,
+      windDeg,
+      scentExposed: this.scentExposed,
+      alertedSpeciesName: this.alertedSpeciesName,
+      disturbance,
+      nearbyKey,
+      scanProgress: this.scanProgress,
+      isScanning: this.activeScanId !== null,
+      trackedDist,
+      trackedBearing,
+      progressVersion: this.progressVersion,
+      equippedTool: this.equippedTool,
+      binocularsActive: this.binocularsActive,
+      droneActive: this.droneActive,
+      isCrouching: this.isCrouching,
+      timeOfDay: this.timeOfDay,
+      weather: this.weather,
+      autoCycle: this.autoCycle,
+      postRainActive,
+    };
 
     const speciesScore = (this.discoveredSet.size / SPECIES_CATALOG.length) * 35;
     const interactableScore =
@@ -3736,23 +3991,6 @@ export class WorldEngine {
       Math.round(speciesScore + interactableScore + labScore + rescueScore + trophicScore),
     );
 
-    let trackedInfo: WorldSnapshot['trackedTarget'] = null;
-    if (this.trackedTarget) {
-      const dx = this.trackedTarget.x - this.playerPos.x;
-      const dz = this.trackedTarget.z - this.playerPos.z;
-      const dist = Math.hypot(dx, dz);
-      const worldAngle = Math.atan2(dx, -dz);
-      trackedInfo = {
-        label: this.trackedTarget.label,
-        x: this.trackedTarget.x,
-        z: this.trackedTarget.z,
-        distance: dist,
-        bearingRad: worldAngle + this.camYaw,
-      };
-    }
-
-    const playerAltitude = Math.max(0, Math.round((this.playerPos.y - WATER_LEVEL) * 99.8));
-
     this.callbacks.onSnapshot({
       playerX: this.playerPos.x,
       playerZ: this.playerPos.z,
@@ -3760,16 +3998,16 @@ export class WorldEngine {
       playerYaw: this.playerYaw,
       cameraYaw: this.camYaw,
       biome,
-      discoveredSpecies: Array.from(this.discoveredSet),
-      completedInteractables: Array.from(this.completedInteractables),
-      completedMissions: Array.from(this.completedMissions),
-      discoveredClues: Array.from(this.discoveredClues),
-      collectedSamples: Array.from(this.collectedSamples),
-      analyzedSamples: Array.from(this.analyzedSamples),
-      craftedRemedies: Array.from(this.craftedRemedies),
-      healedAnimals: Array.from(this.healedAnimals),
-      solvedTrophicLinks: Array.from(this.solvedTrophicLinks),
-      cameraTraps: this.cameraTrapNodes.map((n) => ({ ...n.state })),
+      discoveredSpecies: this.cachedDiscoveredSpecies,
+      completedInteractables: this.cachedCompletedInteractables,
+      completedMissions: this.cachedCompletedMissions,
+      discoveredClues: this.cachedDiscoveredClues,
+      collectedSamples: this.cachedCollectedSamples,
+      analyzedSamples: this.cachedAnalyzedSamples,
+      craftedRemedies: this.cachedCraftedRemedies,
+      healedAnimals: this.cachedHealedAnimals,
+      solvedTrophicLinks: this.cachedSolvedTrophicLinks,
+      cameraTraps: this.cachedCameraTraps,
       equippedTool: this.equippedTool,
       unlockedTools: this.getUnlockedTools(),
       binocularsActive: this.binocularsActive,
@@ -3778,7 +4016,7 @@ export class WorldEngine {
         ? { x: this.dronePos.x, y: this.dronePos.y, z: this.dronePos.z }
         : null,
       isCrouching: this.isCrouching,
-      noiseLevel: Math.round(this.noiseLevel),
+      noiseLevel,
       windAngleRad: this.windAngleRad,
       windStrength: this.windStrength,
       scentExposed: this.scentExposed,
@@ -3792,7 +4030,7 @@ export class WorldEngine {
       timeOfDay: this.timeOfDay,
       weather: this.weather,
       autoCycle: this.autoCycle,
-      postRainActive: this.weather === 'lluvia' || this.postRainTimer > 0,
+      postRainActive,
     });
   }
 
@@ -3824,6 +4062,10 @@ export class WorldEngine {
       }
     });
 
+    if (this.scene.environment) {
+      this.scene.environment.dispose();
+      this.scene.environment = null;
+    }
     this.textures.dispose();
     this.composer?.dispose();
     this.renderer.dispose();

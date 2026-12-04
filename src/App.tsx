@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useRef, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowUp,
@@ -10,14 +10,8 @@ import {
   X,
 } from 'lucide-react';
 import { BottomDock } from './components/BottomDock';
-import { FieldGuideModal } from './components/FieldGuideModal';
-import { FoodWebModal } from './components/FoodWebModal';
-import { LabModal } from './components/LabModal';
-import { MapRadarModal } from './components/MapRadarModal';
-import { MissionsModal } from './components/MissionsModal';
 import { SpeciesIllustration } from './components/SpeciesIllustration';
 import { TopCompass } from './components/TopCompass';
-import { VolcanoInfoModal } from './components/VolcanoInfoModal';
 import { soundEngine } from './game/audio';
 import {
   CameraTrapState,
@@ -37,7 +31,27 @@ import {
   TROPHIC_LINKS,
 } from './game/worldData';
 
+const FieldGuideModal = lazy(() =>
+  import('./components/FieldGuideModal').then((m) => ({ default: m.FieldGuideModal })),
+);
+const LabModal = lazy(() =>
+  import('./components/LabModal').then((m) => ({ default: m.LabModal })),
+);
+const FoodWebModal = lazy(() =>
+  import('./components/FoodWebModal').then((m) => ({ default: m.FoodWebModal })),
+);
+const MissionsModal = lazy(() =>
+  import('./components/MissionsModal').then((m) => ({ default: m.MissionsModal })),
+);
+const MapRadarModal = lazy(() =>
+  import('./components/MapRadarModal').then((m) => ({ default: m.MapRadarModal })),
+);
+const VolcanoInfoModal = lazy(() =>
+  import('./components/VolcanoInfoModal').then((m) => ({ default: m.VolcanoInfoModal })),
+);
+
 const STORAGE_KEY = 'sendero_vivo_save_v1';
+const VOLCANO_STATIONS_TOTAL = MISSION_INTERACTABLES.filter((i) => i.kind === 'volcano_info');
 
 interface SavedProgress {
   discoveredSpecies: string[];
@@ -172,6 +186,7 @@ export default function App() {
   const [bannerMessage, setBannerMessage] = useState<string | null>(null);
   const toastTimerRef = useRef<number>(0);
   const bannerTimerRef = useRef<number>(0);
+  const lastSavedRef = useRef<SavedProgress | null>(null);
 
   const closeAllModals = useCallback(() => {
     setFieldGuideOpen(false);
@@ -197,33 +212,52 @@ export default function App() {
     if (!mount) return;
 
     const initialSave = loadSavedProgress();
+    lastSavedRef.current = initialSave;
 
     const engine = new WorldEngine(
       mount,
       {
         onSnapshot: (next) => {
           setSnapshot(next);
-          try {
-            localStorage.setItem(
-              STORAGE_KEY,
-              JSON.stringify({
-                discoveredSpecies: next.discoveredSpecies,
-                completedInteractables: next.completedInteractables,
-                completedMissions: next.completedMissions,
-                discoveredClues: next.discoveredClues,
-                collectedSamples: next.collectedSamples,
-                analyzedSamples: next.analyzedSamples,
-                craftedRemedies: next.craftedRemedies,
-                healedAnimals: next.healedAnimals,
-                solvedTrophicLinks: next.solvedTrophicLinks,
-                cameraTraps: next.cameraTraps,
-                timeOfDay: next.timeOfDay,
-                weather: next.weather,
-                autoCycle: next.autoCycle,
-              }),
-            );
-          } catch {
-            // Ignore storage write errors
+          const prev = lastSavedRef.current;
+          const progressChanged =
+            !prev ||
+            prev.discoveredSpecies !== next.discoveredSpecies ||
+            prev.completedInteractables !== next.completedInteractables ||
+            prev.completedMissions !== next.completedMissions ||
+            prev.discoveredClues !== next.discoveredClues ||
+            prev.collectedSamples !== next.collectedSamples ||
+            prev.analyzedSamples !== next.analyzedSamples ||
+            prev.craftedRemedies !== next.craftedRemedies ||
+            prev.healedAnimals !== next.healedAnimals ||
+            prev.solvedTrophicLinks !== next.solvedTrophicLinks ||
+            prev.cameraTraps !== next.cameraTraps ||
+            prev.timeOfDay !== next.timeOfDay ||
+            prev.weather !== next.weather ||
+            prev.autoCycle !== next.autoCycle;
+
+          if (progressChanged) {
+            const toSave: SavedProgress = {
+              discoveredSpecies: next.discoveredSpecies,
+              completedInteractables: next.completedInteractables,
+              completedMissions: next.completedMissions,
+              discoveredClues: next.discoveredClues,
+              collectedSamples: next.collectedSamples,
+              analyzedSamples: next.analyzedSamples,
+              craftedRemedies: next.craftedRemedies,
+              healedAnimals: next.healedAnimals,
+              solvedTrophicLinks: next.solvedTrophicLinks,
+              cameraTraps: next.cameraTraps,
+              timeOfDay: next.timeOfDay,
+              weather: next.weather,
+              autoCycle: next.autoCycle,
+            };
+            lastSavedRef.current = toSave;
+            try {
+              localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
+            } catch {
+              // Ignore storage write errors
+            }
           }
         },
         onSpeciesDiscovered: (species) => {
@@ -308,41 +342,100 @@ export default function App() {
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [closeAllModals]);
 
-  const handleToggleMute = () => {
-    const next = !muted;
-    setMuted(next);
-    soundEngine.setMuted(next);
-  };
+  const handleToggleMute = useCallback(() => {
+    setMuted((prev) => {
+      const next = !prev;
+      soundEngine.setMuted(next);
+      return next;
+    });
+  }, []);
 
-  const handleChangeTimeOfDay = (tod: TimeOfDay) => {
+  const handleChangeTimeOfDay = useCallback((tod: TimeOfDay) => {
     engineRef.current?.setTimeOfDay(tod);
-  };
+  }, []);
 
-  const handleChangeWeather = (weather: WeatherType) => {
+  const handleChangeWeather = useCallback((weather: WeatherType) => {
     engineRef.current?.setWeather(weather);
-  };
+  }, []);
 
-  const handleToggleAutoCycle = () => {
+  const handleToggleAutoCycle = useCallback(() => {
     engineRef.current?.setAutoCycle(!snapshot.autoCycle);
-  };
+  }, [snapshot.autoCycle]);
 
-  const handleSelectTool = (tool: EquipmentId) => {
+  const handleSelectTool = useCallback((tool: EquipmentId) => {
     engineRef.current?.setEquippedTool(tool);
-  };
+  }, []);
 
-  const handleTrackSpecies = (sp: SpeciesDefinition) => {
-    engineRef.current?.setTrackedTarget(sp.name, sp.position[0], sp.position[1]);
-    showBanner(`Brújula fijada hacia: ${sp.name}`);
-  };
+  const handleTrackSpecies = useCallback(
+    (sp: SpeciesDefinition) => {
+      engineRef.current?.setTrackedTarget(sp.name, sp.position[0], sp.position[1]);
+      showBanner(`Brújula fijada hacia: ${sp.name}`);
+    },
+    [showBanner],
+  );
 
-  const handleTrackTarget = (label: string, x: number, z: number) => {
-    engineRef.current?.setTrackedTarget(label, x, z);
-    showBanner(`Brújula fijada hacia: ${label}`);
-  };
+  const handleTrackTarget = useCallback(
+    (label: string, x: number, z: number) => {
+      engineRef.current?.setTrackedTarget(label, x, z);
+      showBanner(`Brújula fijada hacia: ${label}`);
+    },
+    [showBanner],
+  );
+
+  const handleToggleDockCollapse = useCallback(() => setDockCollapsed((p) => !p), []);
+  const handleUseTool = useCallback(() => engineRef.current?.useEquippedTool(), []);
+  const handleToggleCrouch = useCallback(() => engineRef.current?.toggleCrouch(), []);
+  const handleResetCamp = useCallback(() => engineRef.current?.resetPlayerToCamp(), []);
+  const handleOpenFieldGuide = useCallback(() => {
+    closeAllModals();
+    setSelectedGuideSpeciesId(null);
+    setFieldGuideOpen(true);
+  }, [closeAllModals]);
+  const handleOpenLab = useCallback(() => {
+    closeAllModals();
+    setLabOpen(true);
+  }, [closeAllModals]);
+  const handleOpenFoodWeb = useCallback(() => {
+    closeAllModals();
+    setFoodWebOpen(true);
+  }, [closeAllModals]);
+  const handleOpenMissions = useCallback(() => {
+    closeAllModals();
+    setMissionsOpen(true);
+  }, [closeAllModals]);
+  const handleOpenMap = useCallback(() => {
+    closeAllModals();
+    setMapOpen(true);
+  }, [closeAllModals]);
+  const handleOpenVolcanoGuide = useCallback(() => {
+    closeAllModals();
+    setSelectedVolcanoStationId(null);
+    setVolcanoModalOpen(true);
+  }, [closeAllModals]);
+
+  const handleCloseFieldGuide = useCallback(() => setFieldGuideOpen(false), []);
+  const handleCloseLab = useCallback(() => setLabOpen(false), []);
+  const handleCloseFoodWeb = useCallback(() => setFoodWebOpen(false), []);
+  const handleCloseMissions = useCallback(() => setMissionsOpen(false), []);
+  const handleCloseMap = useCallback(() => setMapOpen(false), []);
+  const handleCloseVolcanoModal = useCallback(() => setVolcanoModalOpen(false), []);
+  const handleSampleAnalyzed = useCallback(
+    (sampleId: string) => engineRef.current?.markSampleAnalyzed(sampleId),
+    [],
+  );
+  const handleRemedyCrafted = useCallback(
+    (remedyId: string) => engineRef.current?.markRemedyCrafted(remedyId),
+    [],
+  );
+  const handleTrophicLinkSolved = useCallback(
+    (linkId: string) => engineRef.current?.markTrophicLinkSolved(linkId),
+    [],
+  );
 
   const biomeMeta = BIOME_LABELS[snapshot.biome];
-  const nextActiveMission = MISSIONS_CATALOG.find(
-    (m) => !snapshot.completedMissions.includes(m.id),
+  const nextActiveMission = useMemo(
+    () => MISSIONS_CATALOG.find((m) => !snapshot.completedMissions.includes(m.id)),
+    [snapshot.completedMissions],
   );
 
   const getActiveMissionRatio = () => {
@@ -400,10 +493,11 @@ export default function App() {
   };
 
   const missionRatio = getActiveMissionRatio();
-  const volcanoStationsTotal = MISSION_INTERACTABLES.filter((i) => i.kind === 'volcano_info');
-  const volcanoStationsUnlocked = volcanoStationsTotal.filter((i) =>
-    snapshot.completedInteractables.includes(i.id),
-  ).length;
+  const volcanoStationsUnlocked = useMemo(
+    () =>
+      VOLCANO_STATIONS_TOTAL.filter((i) => snapshot.completedInteractables.includes(i.id)).length,
+    [snapshot.completedInteractables],
+  );
   const anyModalOpen =
     fieldGuideOpen || labOpen || foodWebOpen || missionsOpen || mapOpen || volcanoModalOpen;
   const currentDisturbance = Math.round(snapshot.biomeDisturbance[snapshot.biome] || 0);
@@ -753,13 +847,13 @@ export default function App() {
 
       <BottomDock
         collapsed={dockCollapsed}
-        onToggleCollapse={() => setDockCollapsed((p) => !p)}
+        onToggleCollapse={handleToggleDockCollapse}
         discoveredCount={snapshot.discoveredSpecies.length}
         totalSpecies={SPECIES_CATALOG.length}
         completedMissionsCount={snapshot.completedMissions.length}
         totalMissions={MISSIONS_CATALOG.length}
         volcanoStationsCount={volcanoStationsUnlocked}
-        totalVolcanoStations={volcanoStationsTotal.length}
+        totalVolcanoStations={VOLCANO_STATIONS_TOTAL.length}
         collectedSamplesCount={snapshot.collectedSamples.length}
         totalSamples={SAMPLE_NODES.length}
         solvedTrophicCount={snapshot.solvedTrophicLinks.length}
@@ -777,107 +871,101 @@ export default function App() {
         onChangeWeather={handleChangeWeather}
         onToggleAutoCycle={handleToggleAutoCycle}
         onSelectTool={handleSelectTool}
-        onUseTool={() => engineRef.current?.useEquippedTool()}
-        onToggleCrouch={() => engineRef.current?.toggleCrouch()}
+        onUseTool={handleUseTool}
+        onToggleCrouch={handleToggleCrouch}
         onToggleMute={handleToggleMute}
-        onOpenFieldGuide={() => {
-          closeAllModals();
-          setSelectedGuideSpeciesId(null);
-          setFieldGuideOpen(true);
-        }}
-        onOpenLab={() => {
-          closeAllModals();
-          setLabOpen(true);
-        }}
-        onOpenFoodWeb={() => {
-          closeAllModals();
-          setFoodWebOpen(true);
-        }}
-        onOpenMissions={() => {
-          closeAllModals();
-          setMissionsOpen(true);
-        }}
-        onOpenMap={() => {
-          closeAllModals();
-          setMapOpen(true);
-        }}
-        onOpenVolcanoGuide={() => {
-          closeAllModals();
-          setSelectedVolcanoStationId(null);
-          setVolcanoModalOpen(true);
-        }}
-        onResetCamp={() => engineRef.current?.resetPlayerToCamp()}
+        onOpenFieldGuide={handleOpenFieldGuide}
+        onOpenLab={handleOpenLab}
+        onOpenFoodWeb={handleOpenFoodWeb}
+        onOpenMissions={handleOpenMissions}
+        onOpenMap={handleOpenMap}
+        onOpenVolcanoGuide={handleOpenVolcanoGuide}
+        onResetCamp={handleResetCamp}
       />
 
-      <FieldGuideModal
-        open={fieldGuideOpen}
-        discoveredIds={snapshot.discoveredSpecies}
-        discoveredClues={snapshot.discoveredClues}
-        analyzedSamples={snapshot.analyzedSamples}
-        solvedTrophicLinks={snapshot.solvedTrophicLinks}
-        initialSelectedId={selectedGuideSpeciesId}
-        onClose={() => setFieldGuideOpen(false)}
-        onTrackSpecies={handleTrackSpecies}
-      />
+      <Suspense fallback={null}>
+        {fieldGuideOpen && (
+          <FieldGuideModal
+            open={fieldGuideOpen}
+            discoveredIds={snapshot.discoveredSpecies}
+            discoveredClues={snapshot.discoveredClues}
+            analyzedSamples={snapshot.analyzedSamples}
+            solvedTrophicLinks={snapshot.solvedTrophicLinks}
+            initialSelectedId={selectedGuideSpeciesId}
+            onClose={handleCloseFieldGuide}
+            onTrackSpecies={handleTrackSpecies}
+          />
+        )}
 
-      <LabModal
-        open={labOpen}
-        collectedSamples={snapshot.collectedSamples}
-        analyzedSamples={snapshot.analyzedSamples}
-        discoveredSpecies={snapshot.discoveredSpecies}
-        craftedRemedies={snapshot.craftedRemedies}
-        healedAnimals={snapshot.healedAnimals}
-        onClose={() => setLabOpen(false)}
-        onSampleAnalyzed={(sampleId) => engineRef.current?.markSampleAnalyzed(sampleId)}
-        onRemedyCrafted={(remedyId) => engineRef.current?.markRemedyCrafted(remedyId)}
-        onTrackTarget={handleTrackTarget}
-      />
+        {labOpen && (
+          <LabModal
+            open={labOpen}
+            collectedSamples={snapshot.collectedSamples}
+            analyzedSamples={snapshot.analyzedSamples}
+            discoveredSpecies={snapshot.discoveredSpecies}
+            craftedRemedies={snapshot.craftedRemedies}
+            healedAnimals={snapshot.healedAnimals}
+            onClose={handleCloseLab}
+            onSampleAnalyzed={handleSampleAnalyzed}
+            onRemedyCrafted={handleRemedyCrafted}
+            onTrackTarget={handleTrackTarget}
+          />
+        )}
 
-      <FoodWebModal
-        open={foodWebOpen}
-        discoveredSpecies={snapshot.discoveredSpecies}
-        solvedTrophicLinks={snapshot.solvedTrophicLinks}
-        onClose={() => setFoodWebOpen(false)}
-        onTrophicLinkSolved={(linkId) => engineRef.current?.markTrophicLinkSolved(linkId)}
-      />
+        {foodWebOpen && (
+          <FoodWebModal
+            open={foodWebOpen}
+            discoveredSpecies={snapshot.discoveredSpecies}
+            solvedTrophicLinks={snapshot.solvedTrophicLinks}
+            onClose={handleCloseFoodWeb}
+            onTrophicLinkSolved={handleTrophicLinkSolved}
+          />
+        )}
 
-      <MissionsModal
-        open={missionsOpen}
-        discoveredSpecies={snapshot.discoveredSpecies}
-        completedInteractables={snapshot.completedInteractables}
-        completedMissions={snapshot.completedMissions}
-        discoveredClues={snapshot.discoveredClues}
-        analyzedSamples={snapshot.analyzedSamples}
-        healedAnimals={snapshot.healedAnimals}
-        solvedTrophicLinks={snapshot.solvedTrophicLinks}
-        unlockedTools={snapshot.unlockedTools}
-        onClose={() => setMissionsOpen(false)}
-        onTrackTarget={handleTrackTarget}
-      />
+        {missionsOpen && (
+          <MissionsModal
+            open={missionsOpen}
+            discoveredSpecies={snapshot.discoveredSpecies}
+            completedInteractables={snapshot.completedInteractables}
+            completedMissions={snapshot.completedMissions}
+            discoveredClues={snapshot.discoveredClues}
+            analyzedSamples={snapshot.analyzedSamples}
+            healedAnimals={snapshot.healedAnimals}
+            solvedTrophicLinks={snapshot.solvedTrophicLinks}
+            unlockedTools={snapshot.unlockedTools}
+            onClose={handleCloseMissions}
+            onTrackTarget={handleTrackTarget}
+          />
+        )}
 
-      <MapRadarModal
-        open={mapOpen}
-        playerX={snapshot.playerX}
-        playerZ={snapshot.playerZ}
-        discoveredSpecies={snapshot.discoveredSpecies}
-        completedInteractables={snapshot.completedInteractables}
-        discoveredClues={snapshot.discoveredClues}
-        collectedSamples={snapshot.collectedSamples}
-        healedAnimals={snapshot.healedAnimals}
-        cameraTraps={snapshot.cameraTraps}
-        windAngleRad={snapshot.windAngleRad}
-        windStrength={snapshot.windStrength}
-        onClose={() => setMapOpen(false)}
-        onTrackTarget={handleTrackTarget}
-      />
+        {mapOpen && (
+          <MapRadarModal
+            open={mapOpen}
+            playerX={snapshot.playerX}
+            playerZ={snapshot.playerZ}
+            discoveredSpecies={snapshot.discoveredSpecies}
+            completedInteractables={snapshot.completedInteractables}
+            discoveredClues={snapshot.discoveredClues}
+            collectedSamples={snapshot.collectedSamples}
+            healedAnimals={snapshot.healedAnimals}
+            cameraTraps={snapshot.cameraTraps}
+            windAngleRad={snapshot.windAngleRad}
+            windStrength={snapshot.windStrength}
+            onClose={handleCloseMap}
+            onTrackTarget={handleTrackTarget}
+          />
+        )}
 
-      <VolcanoInfoModal
-        open={volcanoModalOpen}
-        initialStationId={selectedVolcanoStationId}
-        completedInteractables={snapshot.completedInteractables}
-        onClose={() => setVolcanoModalOpen(false)}
-        onTrackStation={handleTrackTarget}
-      />
+        {volcanoModalOpen && (
+          <VolcanoInfoModal
+            open={volcanoModalOpen}
+            initialStationId={selectedVolcanoStationId}
+            completedInteractables={snapshot.completedInteractables}
+            onClose={handleCloseVolcanoModal}
+            onTrackStation={handleTrackTarget}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
