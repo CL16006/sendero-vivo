@@ -1,0 +1,6 @@
+{
+  "name": "Sendero Vivo",
+  "description": "Juego 3D de exploración ecológica donde recorres biomas vivos, catalogas especies y restauras el ecosistema mediante misiones.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
