@@ -619,6 +619,7 @@ export class WorldEngine {
 
     const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
     this.scene.environment = pmremGenerator.fromScene(new RoomEnvironment(), 0.04).texture;
+    this.scene.environmentIntensity = this.timeOfDay === 'crepusculo' ? 0.18 : 1.0;
     pmremGenerator.dispose();
 
     this.hemiLight = new THREE.HemisphereLight(
@@ -698,6 +699,7 @@ export class WorldEngine {
         uHorizonColor: { value: new THREE.Color(preset.horizonColor) },
         uSunDir: { value: new THREE.Vector3(...preset.sunPos).normalize() },
         uSunColor: { value: new THREE.Color(preset.sunColor) },
+        uSunDiscIntensity: { value: this.timeOfDay === 'crepusculo' ? 0.0 : 1.0 },
         uStarIntensity: { value: preset.starIntensity },
         uTime: { value: 0 },
       },
@@ -713,6 +715,7 @@ export class WorldEngine {
         uniform vec3 uHorizonColor;
         uniform vec3 uSunDir;
         uniform vec3 uSunColor;
+        uniform float uSunDiscIntensity;
         uniform float uStarIntensity;
         uniform float uTime;
         varying vec3 vWorldDir;
@@ -728,10 +731,12 @@ export class WorldEngine {
           float h = clamp(dir.y, 0.0, 1.0);
           vec3 sky = mix(uHorizonColor, uZenithColor, pow(h, 0.55));
 
-          // Solar disc & warm atmospheric halo
-          float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
-          sky += uSunColor * pow(sunDot, 10.0) * 0.35;
-          sky += uSunColor * smoothstep(0.9965, 0.9992, sunDot) * 1.1;
+          // Solar disc & warm atmospheric halo (hidden at night)
+          if (uSunDiscIntensity > 0.001) {
+            float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+            sky += uSunColor * pow(sunDot, 10.0) * 0.35 * uSunDiscIntensity;
+            sky += uSunColor * smoothstep(0.9965, 0.9992, sunDot) * 1.1 * uSunDiscIntensity;
+          }
 
           // Subtle twilight starfield
           if (uStarIntensity > 0.01 && h > 0.08) {
@@ -869,10 +874,12 @@ export class WorldEngine {
 
   private buildWater() {
     const isCleaned = this.isWetlandCleaned();
+    const initialSunReflection = this.timeOfDay === 'crepusculo' ? 0.0 : 1.0;
     const attachWaterShader = (mat: THREE.MeshStandardMaterial, waveScale: number) => {
       mat.onBeforeCompile = (shader) => {
         shader.uniforms.uTime = { value: 0 };
         shader.uniforms.uPlayerWater = { value: new THREE.Vector4(0, 0, 0, 0) };
+        shader.uniforms.uSunReflection = { value: initialSunReflection };
         mat.userData.shader = shader;
 
         shader.vertexShader =
@@ -894,7 +901,7 @@ export class WorldEngine {
         );
 
         shader.fragmentShader =
-          'uniform float uTime;\nuniform vec4 uPlayerWater;\nvarying vec2 vWaterWorldXZ;\nvarying float vWaveCrest;\n' +
+          'uniform float uTime;\nuniform vec4 uPlayerWater;\nuniform float uSunReflection;\nvarying vec2 vWaterWorldXZ;\nvarying float vWaveCrest;\n' +
           shader.fragmentShader;
         shader.fragmentShader = shader.fragmentShader.replace(
           '#include <color_fragment>',
@@ -909,6 +916,14 @@ export class WorldEngine {
           diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.86, 0.97, 1.0), foam * 0.68);
           `,
         );
+        shader.fragmentShader = shader.fragmentShader.replace(
+          '#include <lights_fragment_end>',
+          `
+          #include <lights_fragment_end>
+          reflectedLight.directSpecular *= uSunReflection;
+          reflectedLight.indirectSpecular *= mix(0.04, 1.0, uSunReflection);
+          `,
+        );
       };
     };
 
@@ -916,7 +931,7 @@ export class WorldEngine {
       color: isCleaned ? 0x168a94 : 0x38665c,
       roughness: 0.12,
       metalness: 0.08,
-      envMapIntensity: 1.25,
+      envMapIntensity: initialSunReflection * 1.25,
       transparent: true,
       opacity: isCleaned ? 0.74 : 0.84,
       depthWrite: false,
@@ -948,7 +963,7 @@ export class WorldEngine {
       emissiveIntensity: 0.22,
       roughness: 0.1,
       metalness: 0.08,
-      envMapIntensity: 1.2,
+      envMapIntensity: initialSunReflection * 1.2,
       transparent: true,
       opacity: 0.78,
       depthWrite: false,
@@ -3593,10 +3608,12 @@ export class WorldEngine {
     }
 
     const preset = TIME_PRESETS[this.timeOfDay];
+    const isNight = this.timeOfDay === 'crepusculo';
     const isRain = this.weather === 'lluvia';
     const isFog = this.weather === 'niebla';
     const targetFogDensity = isFog ? preset.fogDensity * 2.35 : isRain ? preset.fogDensity * 1.45 : preset.fogDensity;
     const targetSunMult = isRain ? 0.62 : isFog ? 0.72 : 1.0;
+    const targetSunReflection = isNight ? 0.0 : isRain ? 0.3 : isFog ? 0.4 : 1.0;
 
     // Sky dome shader smooth transitions
     _targetColorA.setHex(preset.zenithColor);
@@ -3610,6 +3627,12 @@ export class WorldEngine {
     this.skyMat.uniforms.uSunColor.value.lerp(_targetColorA, Math.min(1, delta * 2.5));
     _vec3A.set(...preset.sunPos).normalize();
     this.skyMat.uniforms.uSunDir.value.lerp(_vec3A, Math.min(1, delta * 2.5));
+    this.skyMat.uniforms.uSunDiscIntensity.value = THREE.MathUtils.damp(
+      this.skyMat.uniforms.uSunDiscIntensity.value,
+      isNight || isRain || isFog ? 0.0 : 1.0,
+      2.5,
+      delta,
+    );
     this.skyMat.uniforms.uStarIntensity.value = THREE.MathUtils.damp(
       this.skyMat.uniforms.uStarIntensity.value,
       isRain || isFog ? 0 : preset.starIntensity,
@@ -3618,6 +3641,12 @@ export class WorldEngine {
     );
     this.skyMat.uniforms.uTime.value = elapsed;
     this.skyDome.position.set(this.playerPos.x, 0, this.playerPos.z);
+    this.scene.environmentIntensity = THREE.MathUtils.damp(
+      this.scene.environmentIntensity,
+      isNight ? 0.18 : 1.0,
+      2.5,
+      delta,
+    );
 
     if (this.scene.background instanceof THREE.Color) {
       this.scene.background.lerp(_targetColorB, Math.min(1, delta * 2.5));
@@ -3681,18 +3710,46 @@ export class WorldEngine {
     const waterWakeIntensity = this.isInWater
       ? THREE.MathUtils.clamp(0.32 + this.moveBlend * 0.72, 0, 1)
       : 0;
+    this.waterMat.envMapIntensity = THREE.MathUtils.damp(
+      this.waterMat.envMapIntensity,
+      targetSunReflection * 1.25,
+      2.5,
+      delta,
+    );
     if (this.waterMat.userData.shader) {
-      this.waterMat.userData.shader.uniforms.uTime.value = elapsed;
-      this.waterMat.userData.shader.uniforms.uPlayerWater.value.set(
+      const shader = this.waterMat.userData.shader;
+      shader.uniforms.uTime.value = elapsed;
+      shader.uniforms.uSunReflection.value = THREE.MathUtils.damp(
+        shader.uniforms.uSunReflection.value,
+        targetSunReflection,
+        2.5,
+        delta,
+      );
+      shader.uniforms.uPlayerWater.value.set(
         this.playerPos.x,
         this.playerPos.z,
         waterWakeIntensity,
         this.splashWaveRadius,
       );
     }
+    if (this.springMat) {
+      this.springMat.envMapIntensity = THREE.MathUtils.damp(
+        this.springMat.envMapIntensity,
+        targetSunReflection * 1.2,
+        2.5,
+        delta,
+      );
+    }
     if (this.springMat?.userData.shader) {
-      this.springMat.userData.shader.uniforms.uTime.value = elapsed;
-      this.springMat.userData.shader.uniforms.uPlayerWater.value.set(
+      const shader = this.springMat.userData.shader;
+      shader.uniforms.uTime.value = elapsed;
+      shader.uniforms.uSunReflection.value = THREE.MathUtils.damp(
+        shader.uniforms.uSunReflection.value,
+        targetSunReflection,
+        2.5,
+        delta,
+      );
+      shader.uniforms.uPlayerWater.value.set(
         this.playerPos.x,
         this.playerPos.z,
         waterWakeIntensity,
