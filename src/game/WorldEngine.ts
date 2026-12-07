@@ -14,18 +14,36 @@ import {
   createCoastalBeaconPier,
   createEcoDroneModel,
   createExplorerCharacter,
+  createLagoonFishSchool,
   createMissionPropModel,
   createRescueAnimalModel,
   createResearchCamp,
   createSampleNodeModel,
   createSpeciesModel,
   createVolcanoFumarole,
+  createVolcanoPioneerFerns,
   createWetlandDock,
   ExplorerRig,
 } from './models';
 import { soundEngine } from './audio';
+import {
+  BIOME_ORDER,
+  computeBiomeHealthMap,
+  computeBiomeRestorationFlags,
+  createInitialBiomeHealthMap,
+} from './engine/biomeHealth';
+import { EnvironmentDirector } from './engine/EnvironmentDirector';
+import { GLOBAL_EVENT_META, GlobalEventScheduler } from './engine/eventScheduler';
+import { evaluateSpeciesBlockedReason } from './engine/speciesGating';
+import {
+  getCoastalObjectY,
+  getWaterInfoAt,
+  getWaterLevelAt,
+} from './engine/worldWater';
 import { createProceduralTextures, ProceduralTextures } from './textures';
 import {
+  ActiveEventSnapshot,
+  BiomeHealthEntry,
   BiomeId,
   CameraTrapState,
   EquipmentId,
@@ -40,6 +58,7 @@ import {
   WorldSnapshot,
 } from './types';
 import {
+  BIOME_LABELS,
   CANYON_CENTER_X,
   CANYON_CENTER_Z,
   FIELD_CLUES,
@@ -74,66 +93,6 @@ function dampAngle(current: number, target: number, lambda: number, dt: number):
   if (diff > Math.PI) diff -= Math.PI * 2;
   if (diff < -Math.PI) diff += Math.PI * 2;
   return current + diff * (1 - Math.exp(-lambda * dt));
-}
-
-function getWalkableFloorAt(
-  x: number,
-  z: number,
-  currentY: number,
-): { floorY: number; onStructure: boolean } {
-  const terrainY = groundHeightAt(x, z);
-
-  // Wetland Boardwalk Dock at (-20, 26), rotated 0.68 rad, deck top = WATER_LEVEL + 0.86
-  const dx = x + 20;
-  const dz = z - 26;
-  const dockCos = Math.cos(0.68);
-  const dockSin = Math.sin(0.68);
-  const dockLX = dx * dockCos - dz * dockSin;
-  const dockLZ = dx * dockSin + dz * dockCos;
-  const dockTop = WATER_LEVEL + 0.86;
-  if (Math.abs(dockLX) <= 1.32 && Math.abs(dockLZ) <= 4.82 && currentY >= dockTop - 0.55) {
-    return { floorY: Math.max(terrainY, dockTop), onStructure: true };
-  }
-
-  // Coastal Beacon Pier walkway at (-91.5, 8), deck top = WATER_LEVEL + 1.1
-  const pierTop = WATER_LEVEL + 1.1;
-  if (Math.abs(x + 91.5) <= 1.25 && Math.abs(z - 8) <= 3.65 && currentY >= pierTop - 0.55) {
-    return { floorY: Math.max(terrainY, pierTop), onStructure: true };
-  }
-
-  return { floorY: terrainY, onStructure: false };
-}
-
-function getWaterInfoAt(
-  x: number,
-  z: number,
-  elapsed: number,
-  currentY: number,
-): { floorY: number; waterSurfaceY: number; waterDepth: number; onStructure: boolean } {
-  const { floorY, onStructure } = getWalkableFloorAt(x, z, currentY);
-  if (onStructure) {
-    return { floorY, waterSurfaceY: WATER_LEVEL, waterDepth: 0, onStructure: true };
-  }
-
-  const springDist = Math.hypot(x - CANYON_CENTER_X, z - CANYON_CENTER_Z);
-  const inSpring = springDist < 10.5;
-  const inLagoonBounds = x >= -78 && x <= 14 && z >= -18 && z <= 74;
-  const inCoastBounds = x <= -67 && Math.abs(z) <= 130;
-
-  if (!inSpring && !inLagoonBounds && !inCoastBounds) {
-    return { floorY, waterSurfaceY: WATER_LEVEL, waterDepth: 0, onStructure: false };
-  }
-
-  const baseWaterY = inSpring ? 0.35 : WATER_LEVEL;
-  const waveY = inSpring
-    ? Math.sin(x * 0.6 + elapsed * 1.4) * 0.012
-    : Math.sin(x * 0.42 + elapsed * 1.9) * 0.035 +
-      Math.cos(z * 0.48 + elapsed * 1.5) * 0.035 +
-      Math.sin((x - z) * 0.65 + elapsed * 2.3) * 0.015;
-  const waterSurfaceY = baseWaterY + waveY;
-  const waterDepth = Math.max(0, waterSurfaceY - floorY);
-
-  return { floorY, waterSurfaceY, waterDepth, onStructure: false };
 }
 
 interface TimePreset {
@@ -302,8 +261,22 @@ export class WorldEngine {
   private rimLight!: THREE.DirectionalLight;
   private waterMesh!: THREE.Mesh;
   private coastWaterMesh!: THREE.Mesh;
-  private waterMat!: THREE.MeshStandardMaterial;
+  private lagoonWaterMat!: THREE.MeshStandardMaterial;
+  private coastWaterMat!: THREE.MeshStandardMaterial;
   private springMat: THREE.MeshStandardMaterial | null = null;
+  private environmentDirector!: EnvironmentDirector;
+  private eventScheduler = new GlobalEventScheduler();
+  private biomeHealth: Record<BiomeId, BiomeHealthEntry> = createInitialBiomeHealthMap();
+  private activeEventSnapshot: ActiveEventSnapshot | null = null;
+  private coastalTideOffset = 0;
+  private craterLight: THREE.PointLight | null = null;
+  private ancientRuinsGroup!: THREE.Group;
+  private lagoonFishGroup!: THREE.Group;
+  private volcanoFernsGroup!: THREE.Group;
+  private stormLightningBoost = 0;
+  private volcanoShakeX = 0;
+  private volcanoShakeY = 0;
+  private cachedEcosystemHealth = 0;
   private splashPoints: THREE.Points | null = null;
   private splashPositions: Float32Array | null = null;
   private splashVelocities: Float32Array | null = null;
@@ -316,7 +289,6 @@ export class WorldEngine {
   private volcanoPlume: THREE.Points | null = null;
   private volcanoPlumeVelocities: Float32Array | null = null;
   private lastCraterWarnTime = -10;
-  private windMaterials: THREE.MeshStandardMaterial[] = [];
   private firefliesMat!: THREE.PointsMaterial;
   private fireflies!: THREE.Points;
   private rainPoints: THREE.Points | null = null;
@@ -383,6 +355,7 @@ export class WorldEngine {
     weather: WeatherType;
     autoCycle: boolean;
     postRainActive: boolean;
+    activeEventKey: string;
   } | null = null;
   private progressVersion = 0;
 
@@ -470,6 +443,7 @@ export class WorldEngine {
   private handleWheelBound: (e: WheelEvent) => void;
   private handleContextLostBound: (e: Event) => void;
   private handleContextRestoredBound: (e: Event) => void;
+  private handleFirstGestureBound: () => void;
 
   constructor(
     container: HTMLElement,
@@ -544,13 +518,22 @@ export class WorldEngine {
     this.handleContextRestoredBound = () => {
       this.callbacks.onContextLost(false);
     };
+    this.handleFirstGestureBound = () => {
+      soundEngine.initAmbience();
+      window.removeEventListener('pointerdown', this.handleFirstGestureBound);
+      window.removeEventListener('keydown', this.handleFirstGestureBound);
+    };
 
-    this.refreshBiomeRestorationCache();
     this.initRenderer();
+    this.environmentDirector = new EnvironmentDirector(this.isSoftwareGl);
     this.initScene();
     this.buildWorld();
+    this.refreshBiomeRestorationCache(true);
     if (initialSave?.cameraTraps) {
       initialSave.cameraTraps.forEach((trap) => this.spawnCameraTrapMesh(trap));
+    }
+    if (this.weather === 'lluvia') {
+      soundEngine.setRainAmbience(true);
     }
     this.initPostProcessing();
     this.bindEvents();
@@ -677,6 +660,14 @@ export class WorldEngine {
     this.buildInstancedNature();
     this.buildLandmarks();
     this.buildVolcanoFeatures();
+    if (this.craterLight && this.ancientRuinsGroup) {
+      this.environmentDirector.attachSceneObjects(this.scene, this.textures, {
+        ruins: this.ancientRuinsGroup,
+        lagoonFishGroup: this.lagoonFishGroup,
+        volcanoFernsGroup: this.volcanoFernsGroup,
+        craterLight: this.craterLight,
+      });
+    }
     this.buildExplorer();
     this.buildSpecies();
     this.buildInteractables();
@@ -796,6 +787,7 @@ export class WorldEngine {
 
     const pos = geo.attributes.position;
     const colors = new Float32Array(pos.count * 3);
+    const biomeIndices = new Float32Array(pos.count);
     const c = new THREE.Color();
 
     for (let i = 0; i < pos.count; i++) {
@@ -805,6 +797,7 @@ export class WorldEngine {
       pos.setY(i, y);
 
       const biome = getBiomeAt(x, z);
+      biomeIndices[i] = Math.max(0, BIOME_ORDER.indexOf(biome));
       const dist = Math.hypot(x, z);
       const vDist = Math.hypot(x - VOLCANO_CENTER_X, z - VOLCANO_CENTER_Z);
 
@@ -856,6 +849,7 @@ export class WorldEngine {
     }
 
     geo.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+    geo.setAttribute('aBiomeIndex', new THREE.BufferAttribute(biomeIndices, 1));
     geo.computeVertexNormals();
 
     const terrainMat = new THREE.MeshStandardMaterial({
@@ -866,6 +860,7 @@ export class WorldEngine {
       roughness: 0.9,
       metalness: 0.02,
     });
+    this.environmentDirector.patchTerrainMaterial(terrainMat);
 
     const terrainMesh = new THREE.Mesh(geo, terrainMat);
     terrainMesh.receiveShadow = true;
@@ -927,29 +922,43 @@ export class WorldEngine {
       };
     };
 
-    this.waterMat = new THREE.MeshStandardMaterial({
+    this.lagoonWaterMat = new THREE.MeshStandardMaterial({
       color: isCleaned ? 0x168a94 : 0x38665c,
       roughness: 0.12,
       metalness: 0.08,
       envMapIntensity: initialSunReflection * 1.25,
       transparent: true,
-      opacity: isCleaned ? 0.74 : 0.84,
+      opacity: isCleaned ? 0.74 : 0.85,
       depthWrite: false,
     });
-    attachWaterShader(this.waterMat, 1.0);
+    attachWaterShader(this.lagoonWaterMat, 1.0);
 
-    // Wetland Lagoon water
-    const lagoonGeo = new THREE.PlaneGeometry(92, 92, 52, 52);
+    this.coastWaterMat = new THREE.MeshStandardMaterial({
+      color: 0x2a6669,
+      roughness: 0.12,
+      metalness: 0.08,
+      envMapIntensity: initialSunReflection * 1.25,
+      transparent: true,
+      opacity: 0.84,
+      depthWrite: false,
+    });
+    attachWaterShader(this.coastWaterMat, 1.0);
+
+    // Wetland Lagoon water (trimmed at x = -67 to avoid overlapping coastWaterMesh)
+    const lagoonGeo = new THREE.PlaneGeometry(81, 92, 48, 52);
     lagoonGeo.rotateX(-Math.PI / 2);
-    this.waterMesh = new THREE.Mesh(lagoonGeo, this.waterMat);
-    this.waterMesh.position.set(LAKE_CENTER_X + 6, WATER_LEVEL, LAKE_CENTER_Z - 6);
+    this.waterMesh = new THREE.Mesh(lagoonGeo, this.lagoonWaterMat);
+    this.waterMesh.position.set(LAKE_CENTER_X + 11.5, WATER_LEVEL, LAKE_CENTER_Z - 6);
     this.waterMesh.receiveShadow = true;
     this.scene.add(this.waterMesh);
 
-    // Coastal Western Ocean water (extends seamlessly to shoreline)
+    this.lagoonFishGroup = createLagoonFishSchool();
+    this.scene.add(this.lagoonFishGroup);
+
+    // Coastal Western Ocean water (x in [-209, -67], extends seamlessly to shoreline)
     const coastGeo = new THREE.PlaneGeometry(142, 260, 36, 48);
     coastGeo.rotateX(-Math.PI / 2);
-    this.coastWaterMesh = new THREE.Mesh(coastGeo, this.waterMat);
+    this.coastWaterMesh = new THREE.Mesh(coastGeo, this.coastWaterMat);
     this.coastWaterMesh.position.set(-138, WATER_LEVEL, 0);
     this.coastWaterMesh.receiveShadow = false;
     this.scene.add(this.coastWaterMesh);
@@ -1021,30 +1030,6 @@ export class WorldEngine {
     return debrisIds.every((id) => this.completedInteractables.has(id));
   }
 
-  private createWindSwayMaterial(baseColor = 0xffffff, roughness = 0.78): THREE.MeshStandardMaterial {
-    const mat = new THREE.MeshStandardMaterial({
-      color: baseColor,
-      roughness,
-      metalness: 0.02,
-    });
-    mat.onBeforeCompile = (shader) => {
-      shader.uniforms.uTime = { value: 0 };
-      mat.userData.shader = shader;
-      shader.vertexShader = 'uniform float uTime;\n' + shader.vertexShader;
-      shader.vertexShader = shader.vertexShader.replace(
-        '#include <begin_vertex>',
-        `
-        #include <begin_vertex>
-        float sway = max(0.0, position.y) * 0.045;
-        transformed.x += sin(uTime * 1.6 + position.z * 0.6) * sway;
-        transformed.z += cos(uTime * 1.3 + position.x * 0.6) * sway * 0.6;
-        `,
-      );
-    };
-    this.windMaterials.push(mat);
-    return mat;
-  }
-
   private buildInstancedNature() {
     let seed = 2026;
     const rand = () => {
@@ -1088,7 +1073,11 @@ export class WorldEngine {
       const coneHighGeo = new THREE.ConeGeometry(1.2, 2.6, 9);
       coneHighGeo.translate(0, 4.85, 0);
 
-      const foliageMat = this.createWindSwayMaterial(0xffffff, 0.82);
+      const foliageMat = this.environmentDirector.createFoliageMaterial({
+        baseColor: 0xffffff,
+        roughness: 0.82,
+      });
+      const canopyDepthMat = this.environmentDirector.createFoliageDepthMaterial(false);
 
       const trunks = new THREE.InstancedMesh(trunkGeo, trunkMat, pineCoords.length);
       const conesLow = new THREE.InstancedMesh(coneLowGeo, foliageMat, pineCoords.length);
@@ -1097,7 +1086,12 @@ export class WorldEngine {
       trunks.castShadow = true;
       conesLow.castShadow = true;
       conesHigh.castShadow = true;
+      conesLow.customDepthMaterial = canopyDepthMat;
+      conesHigh.customDepthMaterial = canopyDepthMat;
       conesLow.receiveShadow = true;
+
+      const pineBiomeIdx = new Float32Array(pineCoords.length);
+      const pinePhase = new Float32Array(pineCoords.length);
 
       pineCoords.forEach((p, idx) => {
         const y = groundHeightAt(p.x, p.z);
@@ -1110,10 +1104,20 @@ export class WorldEngine {
         conesLow.setMatrixAt(idx, dummy.matrix);
         conesHigh.setMatrixAt(idx, dummy.matrix);
 
+        pineBiomeIdx[idx] = Math.max(0, BIOME_ORDER.indexOf(getBiomeAt(p.x, p.z)));
+        pinePhase[idx] = idx * 0.43;
+
         tint.setHex(0x285e3d).offsetHSL((rand() - 0.5) * 0.05, 0, (rand() - 0.5) * 0.08);
         conesLow.setColorAt(idx, tint);
         conesHigh.setColorAt(idx, tint.clone().offsetHSL(0, 0, 0.04));
       });
+
+      const pineBiomeAttr = new THREE.InstancedBufferAttribute(pineBiomeIdx, 1);
+      const pinePhaseAttr = new THREE.InstancedBufferAttribute(pinePhase, 1);
+      coneLowGeo.setAttribute('aBiomeIndex', pineBiomeAttr);
+      coneLowGeo.setAttribute('aPhase', pinePhaseAttr);
+      coneHighGeo.setAttribute('aBiomeIndex', pineBiomeAttr);
+      coneHighGeo.setAttribute('aPhase', pinePhaseAttr);
 
       trunks.instanceMatrix.needsUpdate = true;
       conesLow.instanceMatrix.needsUpdate = true;
@@ -1121,8 +1125,14 @@ export class WorldEngine {
       if (conesLow.instanceColor) conesLow.instanceColor.needsUpdate = true;
       if (conesHigh.instanceColor) conesHigh.instanceColor.needsUpdate = true;
       trunks.computeBoundingSphere();
-      conesLow.computeBoundingSphere();
-      conesHigh.computeBoundingSphere();
+      conesLow.geometry.boundingSphere = new THREE.Sphere(
+        new THREE.Vector3(0, 0, 0),
+        WORLD_RADIUS + 40,
+      );
+      conesHigh.geometry.boundingSphere = new THREE.Sphere(
+        new THREE.Vector3(0, 0, 0),
+        WORLD_RADIUS + 40,
+      );
       this.scene.add(trunks, conesLow, conesHigh);
     }
 
@@ -1150,13 +1160,21 @@ export class WorldEngine {
 
       const canopyGeo = new THREE.DodecahedronGeometry(1.85, 1);
       canopyGeo.translate(0, 3.65, 0);
-      const canopyMat = this.createWindSwayMaterial(0xffffff, 0.78);
+      const canopyMat = this.environmentDirector.createFoliageMaterial({
+        baseColor: 0xffffff,
+        roughness: 0.78,
+      });
+      const oakDepthMat = this.environmentDirector.createFoliageDepthMaterial(false);
 
       const oakTrunks = new THREE.InstancedMesh(oakTrunkGeo, oakTrunkMat, oakCoords.length);
       const oakCanopies = new THREE.InstancedMesh(canopyGeo, canopyMat, oakCoords.length);
       oakTrunks.castShadow = true;
       oakCanopies.castShadow = true;
+      oakCanopies.customDepthMaterial = oakDepthMat;
       oakCanopies.receiveShadow = true;
+
+      const oakBiomeIdx = new Float32Array(oakCoords.length);
+      const oakPhase = new Float32Array(oakCoords.length);
 
       oakCoords.forEach((p, idx) => {
         const y = groundHeightAt(p.x, p.z);
@@ -1167,16 +1185,25 @@ export class WorldEngine {
         oakTrunks.setMatrixAt(idx, dummy.matrix);
         oakCanopies.setMatrixAt(idx, dummy.matrix);
 
+        oakBiomeIdx[idx] = Math.max(0, BIOME_ORDER.indexOf(p.biome));
+        oakPhase[idx] = idx * 0.61;
+
         const baseHex = p.biome === 'claro' ? 0x2c6e50 : p.biome === 'costa' ? 0x3b8a5a : 0x4b8a42;
         tint.setHex(baseHex).offsetHSL((rand() - 0.5) * 0.06, 0, (rand() - 0.5) * 0.08);
         oakCanopies.setColorAt(idx, tint);
       });
 
+      canopyGeo.setAttribute('aBiomeIndex', new THREE.InstancedBufferAttribute(oakBiomeIdx, 1));
+      canopyGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(oakPhase, 1));
+
       oakTrunks.instanceMatrix.needsUpdate = true;
       oakCanopies.instanceMatrix.needsUpdate = true;
       if (oakCanopies.instanceColor) oakCanopies.instanceColor.needsUpdate = true;
       oakTrunks.computeBoundingSphere();
-      oakCanopies.computeBoundingSphere();
+      oakCanopies.geometry.boundingSphere = new THREE.Sphere(
+        new THREE.Vector3(0, 0, 0),
+        WORLD_RADIUS + 40,
+      );
       this.scene.add(oakTrunks, oakCanopies);
     }
 
@@ -1228,9 +1255,15 @@ export class WorldEngine {
     const flowerGeo = new THREE.ConeGeometry(0.2, 0.42, 5);
     flowerGeo.rotateX(Math.PI);
     flowerGeo.translate(0, 0.28, 0);
-    const flowerMat = this.createWindSwayMaterial(0xffffff, 0.65);
+    const flowerMat = this.environmentDirector.createFoliageMaterial({
+      baseColor: 0xffffff,
+      roughness: 0.65,
+      isFlowers: true,
+    });
     const flowers = new THREE.InstancedMesh(flowerGeo, flowerMat, flowerCount);
 
+    const flowerBiomeIdx = new Float32Array(flowerCount);
+    const flowerPhase = new Float32Array(flowerCount);
     const palette = [0xfacc15, 0xfb923c, 0xa78bfa, 0xf472b6, 0xe2e8f0];
     let fPlaced = 0;
     for (let i = 0; i < 820 && fPlaced < flowerCount; i++) {
@@ -1250,14 +1283,22 @@ export class WorldEngine {
       dummy.updateMatrix();
       flowers.setMatrixAt(fPlaced, dummy.matrix);
 
+      flowerBiomeIdx[fPlaced] = Math.max(0, BIOME_ORDER.indexOf(biome));
+      flowerPhase[fPlaced] = fPlaced * 0.51;
+
       tint.setHex(palette[Math.floor(rand() * palette.length)]);
       flowers.setColorAt(fPlaced, tint);
       fPlaced++;
     }
+    flowerGeo.setAttribute('aBiomeIndex', new THREE.InstancedBufferAttribute(flowerBiomeIdx, 1));
+    flowerGeo.setAttribute('aPhase', new THREE.InstancedBufferAttribute(flowerPhase, 1));
     flowers.count = fPlaced;
     flowers.instanceMatrix.needsUpdate = true;
     if (flowers.instanceColor) flowers.instanceColor.needsUpdate = true;
-    flowers.computeBoundingSphere();
+    flowers.geometry.boundingSphere = new THREE.Sphere(
+      new THREE.Vector3(0, 0, 0),
+      WORLD_RADIUS + 40,
+    );
     this.scene.add(flowers);
   }
 
@@ -1289,6 +1330,7 @@ export class WorldEngine {
     ruins.position.set(-48, groundHeightAt(-48, -48), -48);
     ruins.rotation.y = 0.52;
     this.scene.add(ruins);
+    this.ancientRuinsGroup = ruins;
     this.obstacles.push({ x: -50, z: -47, r: 1.0 });
     this.obstacles.push({ x: -46, z: -49, r: 1.0 });
 
@@ -1350,6 +1392,10 @@ export class WorldEngine {
     const craterLight = new THREE.PointLight(0xff5a1f, 4.2, 34, 1.8);
     craterLight.position.set(VOLCANO_CENTER_X, 23.4, VOLCANO_CENTER_Z);
     this.scene.add(craterLight);
+    this.craterLight = craterLight;
+
+    this.volcanoFernsGroup = createVolcanoPioneerFerns(groundHeightAt);
+    this.scene.add(this.volcanoFernsGroup);
 
     // 2. Rising Volcanic Smoke & Glowing Ember Plume above the Crater
     const plumeCount = 96;
@@ -1447,6 +1493,8 @@ export class WorldEngine {
         floorY = Math.max(terrainY, WATER_LEVEL - 0.34);
       } else if (def.id === 'rana_esmeralda') {
         floorY = Math.max(terrainY, WATER_LEVEL - 0.12);
+      } else if (def.id === 'estrella_mar' || def.id === 'cangrejo_violinista') {
+        floorY = terrainY;
       }
       const y = floorY + (def.yOffset ?? 0);
       group.position.set(def.position[0], y, def.position[1]);
@@ -1784,6 +1832,8 @@ export class WorldEngine {
     canvas.addEventListener('wheel', this.handleWheelBound, { passive: true });
     canvas.addEventListener('webglcontextlost', this.handleContextLostBound);
     canvas.addEventListener('webglcontextrestored', this.handleContextRestoredBound);
+    window.addEventListener('pointerdown', this.handleFirstGestureBound, { passive: true });
+    window.addEventListener('keydown', this.handleFirstGestureBound, { passive: true });
   }
 
   private onResize() {
@@ -1993,8 +2043,10 @@ export class WorldEngine {
     this.emitSnapshot(true);
   }
 
-  public setWeather(weather: WeatherType) {
-    if (this.weather === 'lluvia' && weather !== 'lluvia') {
+  private applyWeather(weather: WeatherType, postRainOverride?: number) {
+    if (postRainOverride !== undefined) {
+      this.postRainTimer = postRainOverride;
+    } else if (this.weather === 'lluvia' && weather !== 'lluvia') {
       this.postRainTimer = 95;
     }
     this.weather = weather;
@@ -2003,6 +2055,14 @@ export class WorldEngine {
       this.rainPoints.visible = weather === 'lluvia';
     }
     soundEngine.setRainAmbience(weather === 'lluvia');
+  }
+
+  public setWeather(weather: WeatherType) {
+    const decision = this.eventScheduler.handleManualWeather(weather);
+    this.activeEventSnapshot = decision.snapshot;
+    if (decision.applyWeatherImmediately) {
+      this.applyWeather(weather, decision.postRainTimerSec);
+    }
     this.emitSnapshot(true);
   }
 
@@ -2138,6 +2198,7 @@ export class WorldEngine {
       this.playerPos.z,
       this.clock.getElapsedTime(),
       this.playerPos.y,
+      this.coastalTideOffset,
     );
     if (this.isSwimming) {
       if (this.playerVelY < 1.2) {
@@ -2293,8 +2354,6 @@ export class WorldEngine {
       this.callbacks.onActionFeedback(`Residuo retirado: ${node.def.label}`);
 
       if (this.isWetlandCleaned()) {
-        this.waterMat.color.setHex(0x168a94);
-        this.waterMat.opacity = 0.74;
         this.callbacks.onActionFeedback('¡El agua de la laguna ha recuperado su pureza!');
       }
     } else if (node.def.kind === 'ghost_net') {
@@ -2351,36 +2410,16 @@ export class WorldEngine {
     this.emitSnapshot(true);
   }
 
-  private isBiomeRestoredForSpecies(biome: BiomeId): boolean {
-    if (biome === 'pradera') {
-      return this.cachedPraderaRestored;
-    }
-    if (biome === 'canon') {
-      return this.cachedCanonRestored;
-    }
-    return true;
-  }
-
   private getSpeciesBlockedReason(node: SpeciesNode): string | null {
-    const def = node.def;
-    if (def.requiresRestorationBiome && !this.isBiomeRestoredForSpecies(def.requiresRestorationBiome)) {
-      if (def.requiresRestorationBiome === 'pradera') {
-        return `${def.name}: erradica al menos 3 malezas invasoras para restaurar su hábitat floral.`;
-      }
-      if (def.requiresRestorationBiome === 'canon') {
-        return `${def.name}: despeja los respiraderos geotérmicos del cañón para que regrese.`;
-      }
-    }
-    if (def.requiresPostRain && this.weather !== 'lluvia' && this.postRainTimer <= 0) {
-      return `${def.name}: solo brota con clima de Lluvia o justo después de llover.`;
-    }
-    if (def.activeTimes && !def.activeTimes.includes(this.timeOfDay)) {
-      return `${def.name}: especie nocturna/crepuscular (cambia a Tarde, Noche o usa una Cámara Trampa).`;
-    }
-    if (def.behavior === 'esquiva' && this.biomeDisturbance[def.biome] >= 78) {
-      return `${def.name}: fauna oculta por exceso de ruido o alteración en la zona. Espera o agáchate.`;
-    }
-    return null;
+    return evaluateSpeciesBlockedReason(node.def, {
+      praderaRestored: this.cachedPraderaRestored,
+      canonRestored: this.cachedCanonRestored,
+      weather: this.weather,
+      postRainTimer: this.postRainTimer,
+      timeOfDay: this.timeOfDay,
+      biomeDisturbance: this.biomeDisturbance,
+      activeEvent: this.activeEventSnapshot,
+    });
   }
 
   private evaluateMissions(silent: boolean) {
@@ -2729,7 +2768,11 @@ export class WorldEngine {
       }
       if (this.keys['Space']) this.dronePos.y += 6.5 * delta;
       if (this.keys['KeyZ'] || this.keys['ControlLeft']) this.dronePos.y -= 6.5 * delta;
-      const minDroneY = Math.max(groundHeightAt(this.dronePos.x, this.dronePos.z), WATER_LEVEL) + 1.4;
+      const minDroneY =
+        Math.max(
+          groundHeightAt(this.dronePos.x, this.dronePos.z),
+          getWaterLevelAt(this.dronePos.x, this.dronePos.z, this.coastalTideOffset),
+        ) + 1.4;
       this.dronePos.y = THREE.MathUtils.clamp(this.dronePos.y, minDroneY, minDroneY + 18);
 
       this.ecoDrone.root.position.set(
@@ -2749,7 +2792,13 @@ export class WorldEngine {
       !this.isCrouching && Boolean(this.keys['ShiftLeft'] || this.keys['ShiftRight'] || this.virtualSprint);
     this.crouchBlend = THREE.MathUtils.damp(this.crouchBlend, this.isCrouching && !this.isSwimming ? 1 : 0, 10, delta);
 
-    const preWater = getWaterInfoAt(this.playerPos.x, this.playerPos.z, elapsed, this.playerPos.y);
+    const preWater = getWaterInfoAt(
+      this.playerPos.x,
+      this.playerPos.z,
+      elapsed,
+      this.playerPos.y,
+      this.coastalTideOffset,
+    );
     const swimThreshold = this.isSwimming ? 1.04 : 1.22;
     const preDeep = preWater.waterDepth >= swimThreshold;
     const preShallow = preWater.waterDepth > 0.05 && !preDeep;
@@ -2861,7 +2910,13 @@ export class WorldEngine {
       this.camera.updateProjectionMatrix();
     }
 
-    const water = getWaterInfoAt(this.playerPos.x, this.playerPos.z, elapsed, this.playerPos.y);
+    const water = getWaterInfoAt(
+      this.playerPos.x,
+      this.playerPos.z,
+      elapsed,
+      this.playerPos.y,
+      this.coastalTideOffset,
+    );
     const swimDepthThreshold = this.isSwimming ? 1.04 : 1.22;
     const inDeepWater = water.waterDepth >= swimDepthThreshold;
     const inShallowWater = water.waterDepth > 0.05 && !inDeepWater;
@@ -3364,13 +3419,16 @@ export class WorldEngine {
           nz = node.basePos.z + Math.sin(node.patrolAngle * 0.8) * node.def.patrolRadius * 0.7 + node.fleeOffsetZ;
 
           const terrainH = groundHeightAt(nx, nz);
+          const localWaterY = getWaterLevelAt(nx, nz, this.coastalTideOffset);
           if (rig?.kind === 'wader') {
-            ny = Math.max(terrainH, WATER_LEVEL - 0.34);
+            ny = Math.max(terrainH, localWaterY - 0.34);
           } else if (node.def.id === 'ajolote_manantial') {
             ny = Math.max(terrainH, 0.08);
+          } else if (node.def.id === 'cangrejo_violinista' || node.def.id === 'estrella_mar') {
+            ny = terrainH;
           } else {
             ny =
-              Math.max(terrainH, WATER_LEVEL) +
+              Math.max(terrainH, localWaterY) +
               (node.def.yOffset ?? 0) +
               (node.def.id === 'mariposa_monarca' || node.def.id === 'colibri_esmeralda'
                 ? Math.sin(t * 2.8) * 0.42
@@ -3442,7 +3500,8 @@ export class WorldEngine {
                 rig.headPivot.rotation.y = Math.sin(t * 0.95) * 0.36;
               }
               // Gentle water ripples when heron wades in the lagoon
-              const submerged = terrainH < WATER_LEVEL - 0.04;
+              const localWaderWater = getWaterLevelAt(nx, nz, this.coastalTideOffset);
+              const submerged = terrainH < localWaderWater - 0.04;
               if (rig.contactShadow && rig.contactShadow.material instanceof THREE.MeshBasicMaterial) {
                 rig.contactShadow.material.opacity = submerged ? 0 : 0.36;
               }
@@ -3450,7 +3509,7 @@ export class WorldEngine {
                 node.rippleTimer -= delta * (0.4 + moveIntensity * 1.4);
                 if (node.rippleTimer <= 0) {
                   node.rippleTimer = 0.85;
-                  this.spawnRippleRing(nx, WATER_LEVEL, nz);
+                  this.spawnRippleRing(nx, localWaderWater, nz);
                 }
               }
             } else if (rig.kind === 'reptile') {
@@ -3574,7 +3633,15 @@ export class WorldEngine {
           node.saplingScale = THREE.MathUtils.damp(node.saplingScale, 1.0, 5.5, delta);
           sapling.scale.setScalar(node.saplingScale);
         }
-      } else if ((node.def.kind === 'debris' || node.def.kind === 'ghost_net') && node.group.visible) {
+      } else if (node.def.kind === 'ghost_net' && node.group.visible) {
+        node.group.position.y = getCoastalObjectY(
+          'ghost_net',
+          node.def.position[0],
+          node.def.position[1],
+          elapsed,
+          this.coastalTideOffset,
+        );
+      } else if (node.def.kind === 'debris' && node.group.visible) {
         node.group.position.y = node.baseY + Math.sin(elapsed * 2.0 + node.def.position[0]) * 0.04;
       } else if (node.def.kind === 'geothermal_vent' && this.completedInteractables.has(node.def.id)) {
         const steam = node.ventSteam;
@@ -3586,6 +3653,33 @@ export class WorldEngine {
   }
 
   private updateAtmosphere(delta: number, elapsed: number) {
+    const eventStep = this.eventScheduler.advance(delta);
+    this.activeEventSnapshot = eventStep.snapshot;
+    if (eventStep.weatherEffect) {
+      this.applyWeather(
+        eventStep.weatherEffect.weather,
+        eventStep.weatherEffect.postRainTimerSec,
+      );
+    }
+    if (eventStep.phaseChangedTo && eventStep.snapshot) {
+      const ev = eventStep.snapshot;
+      if (eventStep.phaseChangedTo === 'aviso') {
+        this.callbacks.onActionFeedback(`Fenómeno próximo: ${ev.title} (${ev.hint})`);
+      } else if (eventStep.phaseChangedTo === 'activo') {
+        this.callbacks.onActionFeedback(`¡${ev.title} en curso! ${ev.hint}`);
+        if (ev.id === 'tormenta_bioluminiscente') {
+          soundEngine.playStormThunder();
+        } else if (ev.id === 'pulso_volcanico') {
+          soundEngine.playVolcanoRumble();
+        }
+      } else if (eventStep.phaseChangedTo === 'post_evento') {
+        this.callbacks.onActionFeedback(`${ev.title}: ventana ecológica activa`);
+      }
+    }
+
+    this.coastalTideOffset = this.eventScheduler.getCoastalTideOffset(elapsed);
+    this.coastWaterMesh.position.y = WATER_LEVEL + this.coastalTideOffset;
+
     if (this.autoCycle) {
       this.cycleTimer += delta;
       if (this.cycleTimer >= 42) {
@@ -3594,12 +3688,14 @@ export class WorldEngine {
         const nextIdx = (order.indexOf(this.timeOfDay) + 1) % order.length;
         this.timeOfDay = order[nextIdx];
       }
-      this.weatherTimer += delta;
-      if (this.weatherTimer >= 58) {
-        this.weatherTimer = 0;
-        const weathers: WeatherType[] = ['despejado', 'lluvia', 'niebla'];
-        const nextW = weathers[(weathers.indexOf(this.weather) + 1) % weathers.length];
-        this.setWeather(nextW);
+      if (!this.eventScheduler.shouldPauseAutoWeatherTimer()) {
+        this.weatherTimer += delta;
+        if (this.weatherTimer >= 58) {
+          this.weatherTimer = 0;
+          const weathers: WeatherType[] = ['despejado', 'lluvia', 'niebla'];
+          const nextW = weathers[(weathers.indexOf(this.weather) + 1) % weathers.length];
+          this.applyWeather(nextW);
+        }
       }
     }
 
@@ -3659,13 +3755,41 @@ export class WorldEngine {
       this.scene.fog.density = THREE.MathUtils.damp(this.scene.fog.density, targetFogDensity, 2.5, delta);
     }
 
-    this.sunLight.color.lerp(_targetColorA, Math.min(1, delta * 2.5));
-    this.sunLight.intensity = THREE.MathUtils.damp(
-      this.sunLight.intensity,
-      preset.sunIntensity * targetSunMult,
-      3,
+    let ventsCleared = 0;
+    for (const item of MISSION_INTERACTABLES) {
+      if (item.kind === 'geothermal_vent' && this.completedInteractables.has(item.id)) {
+        ventsCleared++;
+      }
+    }
+    const canonAcidVeilFactor = Math.max(0, 1 - ventsCleared / 3);
+    const fxOut = this.environmentDirector.update({
       delta,
-    );
+      elapsed,
+      windAngleRad: this.windAngleRad,
+      windStrength: this.windStrength,
+      timeOfDay: this.timeOfDay,
+      weather: this.weather,
+      activeEvent: this.activeEventSnapshot,
+      canonAcidVeilFactor,
+      onBiomeBloomed: (bloomedBiome) => {
+        soundEngine.playBiomeBloomChime();
+        this.callbacks.onActionFeedback(
+          `${BIOME_LABELS[bloomedBiome].name} floreciente: ecosistema en equilibrio`,
+        );
+      },
+    });
+    this.stormLightningBoost = fxOut.lightningIntensity;
+    this.volcanoShakeX = fxOut.shakeOffsetX;
+    this.volcanoShakeY = fxOut.shakeOffsetY;
+
+    this.sunLight.color.lerp(_targetColorA, Math.min(1, delta * 2.5));
+    this.sunLight.intensity =
+      THREE.MathUtils.damp(
+        this.sunLight.intensity,
+        preset.sunIntensity * targetSunMult,
+        3,
+        delta,
+      ) + this.stormLightningBoost * 1.4;
 
     this.sunLight.target.position.set(this.playerPos.x, this.playerPos.y, this.playerPos.z);
     this.sunLight.position.set(
@@ -3678,7 +3802,9 @@ export class WorldEngine {
     _targetColorB.setHex(preset.hemiGround);
     this.hemiLight.color.lerp(_targetColorA, Math.min(1, delta * 2.5));
     this.hemiLight.groundColor.lerp(_targetColorB, Math.min(1, delta * 2.5));
-    this.hemiLight.intensity = THREE.MathUtils.damp(this.hemiLight.intensity, preset.hemiIntensity, 3, delta);
+    this.hemiLight.intensity =
+      THREE.MathUtils.damp(this.hemiLight.intensity, preset.hemiIntensity, 3, delta) +
+      this.stormLightningBoost * 0.65;
 
     this.firefliesMat.opacity = THREE.MathUtils.damp(
       this.firefliesMat.opacity,
@@ -3706,71 +3832,45 @@ export class WorldEngine {
       this.rainPoints.position.set(this.playerPos.x, Math.max(0, this.playerPos.y - 2), this.playerPos.z);
     }
 
-    // Update shader uniforms for animated water, player water wake, magma caldera, and wind-swaying foliage
+    // Update shader uniforms for animated water, player water wake, magma caldera, and ambient audio
     const waterWakeIntensity = this.isInWater
       ? THREE.MathUtils.clamp(0.32 + this.moveBlend * 0.72, 0, 1)
       : 0;
-    this.waterMat.envMapIntensity = THREE.MathUtils.damp(
-      this.waterMat.envMapIntensity,
-      targetSunReflection * 1.25,
-      2.5,
+    this.environmentDirector.updateWaterMaterials({
+      lagoonWaterMat: this.lagoonWaterMat,
+      coastWaterMat: this.coastWaterMat,
+      springMat: this.springMat,
+      elapsed,
       delta,
-    );
-    if (this.waterMat.userData.shader) {
-      const shader = this.waterMat.userData.shader;
-      shader.uniforms.uTime.value = elapsed;
-      shader.uniforms.uSunReflection.value = THREE.MathUtils.damp(
-        shader.uniforms.uSunReflection.value,
-        targetSunReflection,
-        2.5,
-        delta,
-      );
-      shader.uniforms.uPlayerWater.value.set(
-        this.playerPos.x,
-        this.playerPos.z,
-        waterWakeIntensity,
-        this.splashWaveRadius,
-      );
-    }
-    if (this.springMat) {
-      this.springMat.envMapIntensity = THREE.MathUtils.damp(
-        this.springMat.envMapIntensity,
-        targetSunReflection * 1.2,
-        2.5,
-        delta,
-      );
-    }
-    if (this.springMat?.userData.shader) {
-      const shader = this.springMat.userData.shader;
-      shader.uniforms.uTime.value = elapsed;
-      shader.uniforms.uSunReflection.value = THREE.MathUtils.damp(
-        shader.uniforms.uSunReflection.value,
-        targetSunReflection,
-        2.5,
-        delta,
-      );
-      shader.uniforms.uPlayerWater.value.set(
-        this.playerPos.x,
-        this.playerPos.z,
-        waterWakeIntensity,
-        this.splashWaveRadius,
-      );
-    }
+      targetSunReflection,
+      playerX: this.playerPos.x,
+      playerZ: this.playerPos.z,
+      waterWakeIntensity,
+      splashWaveRadius: this.splashWaveRadius,
+      wetlandCleaned: this.isWetlandCleaned(),
+      wetlandProgress: this.biomeHealth.humedal.progress,
+      costaProgress: this.biomeHealth.costa.progress,
+    });
+
     if (this.magmaMat?.userData.shader) {
       this.magmaMat.userData.shader.uniforms.uTime.value = elapsed;
     }
-    for (const mat of this.windMaterials) {
-      if (mat.userData.shader) {
-        mat.userData.shader.uniforms.uTime.value = elapsed;
-      }
-    }
 
-    if (this.volcanoPlume && this.volcanoPlumeVelocities) {
+    const distToVolcano = Math.hypot(
+      this.playerPos.x - VOLCANO_CENTER_X,
+      this.playerPos.z - VOLCANO_CENTER_Z,
+    );
+    if (this.volcanoPlume && this.volcanoPlumeVelocities && distToVolcano <= 95) {
+      const plumeBoost =
+        this.activeEventSnapshot?.id === 'pulso_volcanico' &&
+        this.activeEventSnapshot.phase === 'activo'
+          ? 1.55
+          : 1.0;
       const posAttr = this.volcanoPlume.geometry.attributes.position as THREE.BufferAttribute;
       const arr = posAttr.array as Float32Array;
       const vels = this.volcanoPlumeVelocities;
       for (let i = 0; i < vels.length; i++) {
-        arr[i * 3 + 1] += vels[i] * delta;
+        arr[i * 3 + 1] += vels[i] * plumeBoost * delta;
         arr[i * 3] += Math.sin(elapsed * 0.8 + i) * 0.35 * delta;
         arr[i * 3 + 2] += Math.cos(elapsed * 0.7 + i) * 0.35 * delta;
         if (arr[i * 3 + 1] > 46) {
@@ -3783,6 +3883,12 @@ export class WorldEngine {
       }
       posAttr.needsUpdate = true;
     }
+
+    soundEngine.setBiomeSoundscape(
+      getBiomeAt(this.playerPos.x, this.playerPos.z),
+      this.cachedEcosystemHealth,
+      this.activeEventSnapshot,
+    );
 
     this.cloudsGroup.rotation.y = elapsed * 0.004;
     this.fireflies.rotation.y = elapsed * 0.01;
@@ -3864,7 +3970,11 @@ export class WorldEngine {
       anchor.z + Math.cos(this.camYaw) * horizDist,
     );
 
-    const camFloor = Math.max(groundHeightAt(_vec3A.x, _vec3A.z), WATER_LEVEL) + 0.75;
+    const camFloor =
+      Math.max(
+        groundHeightAt(_vec3A.x, _vec3A.z),
+        getWaterLevelAt(_vec3A.x, _vec3A.z, this.coastalTideOffset),
+      ) + 0.75;
     if (_vec3A.y < camFloor) _vec3A.y = camFloor;
 
     _vec3B.set(anchor.x, anchor.y + lookHeight, anchor.z);
@@ -3873,7 +3983,11 @@ export class WorldEngine {
     this.currentCamPos.lerp(_vec3A, dampFactor);
     this.currentLookAt.lerp(_vec3B, dampFactor);
 
-    this.camera.position.copy(this.currentCamPos);
+    this.camera.position.set(
+      this.currentCamPos.x + this.volcanoShakeX,
+      this.currentCamPos.y + this.volcanoShakeY,
+      this.currentCamPos.z,
+    );
     this.camera.lookAt(this.currentLookAt);
   }
 
@@ -3886,7 +4000,7 @@ export class WorldEngine {
     }
     if (this.cachedCompletedInteractables.length !== this.completedInteractables.size) {
       this.cachedCompletedInteractables = Array.from(this.completedInteractables);
-      this.refreshBiomeRestorationCache();
+      this.unlockedToolsDirty = true;
       changed = true;
     }
     if (this.cachedCompletedMissions.length !== this.completedMissions.size) {
@@ -3928,21 +4042,20 @@ export class WorldEngine {
     }
     if (changed) {
       this.progressVersion++;
+      this.refreshBiomeRestorationCache(false);
     }
   }
 
-  private refreshBiomeRestorationCache() {
-    let praderaCleared = 0;
-    let canonCleared = 0;
-    for (const item of MISSION_INTERACTABLES) {
-      if (item.kind === 'invasive_weed' && this.completedInteractables.has(item.id)) {
-        praderaCleared++;
-      } else if (item.kind === 'geothermal_vent' && this.completedInteractables.has(item.id)) {
-        canonCleared++;
-      }
-    }
-    this.cachedPraderaRestored = praderaCleared >= 3;
-    this.cachedCanonRestored = canonCleared >= 2;
+  private refreshBiomeRestorationCache(immediate = false) {
+    const flags = computeBiomeRestorationFlags(this.completedInteractables);
+    this.cachedPraderaRestored = flags.praderaRestored;
+    this.cachedCanonRestored = flags.canonRestored;
+    this.biomeHealth = computeBiomeHealthMap({
+      completedInteractables: this.completedInteractables,
+      discoveredSpecies: this.discoveredSet,
+      healedAnimals: this.healedAnimals,
+    });
+    this.environmentDirector?.syncBiomeHealth(this.biomeHealth, immediate);
   }
 
   private emitSnapshot(force: boolean) {
@@ -3955,6 +4068,9 @@ export class WorldEngine {
     const windDeg = Math.round((this.windAngleRad * 180) / Math.PI);
     const disturbance = Math.round(this.biomeDisturbance[biome] || 0);
     const postRainActive = this.weather === 'lluvia' || this.postRainTimer > 0;
+    const activeEventKey = this.activeEventSnapshot
+      ? `${this.activeEventSnapshot.id}:${this.activeEventSnapshot.phase}:${Math.ceil(this.activeEventSnapshot.remainingSec)}`
+      : '';
     const nearbyKey = nearbyTarget
       ? `${nearbyTarget.type}:${nearbyTarget.id}:${nearbyTarget.alreadyDone ? 1 : 0}:${nearbyTarget.blockedReason ?? ''}`
       : '';
@@ -4005,7 +4121,8 @@ export class WorldEngine {
       prev.timeOfDay === this.timeOfDay &&
       prev.weather === this.weather &&
       prev.autoCycle === this.autoCycle &&
-      prev.postRainActive === postRainActive
+      prev.postRainActive === postRainActive &&
+      prev.activeEventKey === activeEventKey
     ) {
       return;
     }
@@ -4035,6 +4152,7 @@ export class WorldEngine {
       weather: this.weather,
       autoCycle: this.autoCycle,
       postRainActive,
+      activeEventKey,
     };
 
     const speciesScore = (this.discoveredSet.size / SPECIES_CATALOG.length) * 35;
@@ -4047,6 +4165,7 @@ export class WorldEngine {
       100,
       Math.round(speciesScore + interactableScore + labScore + rescueScore + trophicScore),
     );
+    this.cachedEcosystemHealth = ecosystemHealth;
 
     this.callbacks.onSnapshot({
       playerX: this.playerPos.x,
@@ -4079,6 +4198,7 @@ export class WorldEngine {
       scentExposed: this.scentExposed,
       alertedSpeciesName: this.alertedSpeciesName,
       ecosystemHealth,
+      biomeHealth: this.biomeHealth,
       biomeDisturbance: { ...this.biomeDisturbance },
       nearbyTarget,
       scanProgress: this.scanProgress,
@@ -4088,6 +4208,7 @@ export class WorldEngine {
       weather: this.weather,
       autoCycle: this.autoCycle,
       postRainActive,
+      activeEvent: this.activeEventSnapshot,
     });
   }
 
@@ -4101,6 +4222,8 @@ export class WorldEngine {
     window.removeEventListener('keyup', this.handleKeyUpBound);
     window.removeEventListener('pointermove', this.handlePointerMoveBound);
     window.removeEventListener('pointerup', this.handlePointerUpBound);
+    window.removeEventListener('pointerdown', this.handleFirstGestureBound);
+    window.removeEventListener('keydown', this.handleFirstGestureBound);
 
     const canvas = this.renderer.domElement;
     canvas.removeEventListener('pointerdown', this.handlePointerDownBound);
@@ -4116,8 +4239,14 @@ export class WorldEngine {
         } else {
           obj.material.dispose();
         }
+        if (obj instanceof THREE.Mesh && obj.customDepthMaterial) {
+          obj.customDepthMaterial.dispose();
+        }
       }
     });
+
+    this.environmentDirector?.dispose();
+    soundEngine.dispose();
 
     if (this.scene.environment) {
       this.scene.environment.dispose();

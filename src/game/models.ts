@@ -613,7 +613,113 @@ export function createAncientRuins(textures: ProceduralTextures): THREE.Group {
   pedestal.castShadow = true;
   ruins.add(pedestal);
 
+  // Bioluminescent carved runes & moss mushrooms activated as Claro Ancestral heals
+  const runeMat = new THREE.MeshStandardMaterial({
+    color: 0x5eead4,
+    emissive: 0x2dd4bf,
+    emissiveIntensity: 0.15,
+    roughness: 0.35,
+  });
+  const runesGroup = new THREE.Group();
+  runesGroup.name = 'ruinBioluminescentRunes';
+  for (const px of [-2.2, 2.2]) {
+    const band = new THREE.Mesh(new THREE.BoxGeometry(1.24, 0.18, 1.24), runeMat);
+    band.position.set(px, 2.75, 0);
+    runesGroup.add(band);
+  }
+  const lintelRune = new THREE.Mesh(new THREE.OctahedronGeometry(0.32, 0), runeMat);
+  lintelRune.position.set(0, 4.9, 0.68);
+  runesGroup.add(lintelRune);
+  ruins.add(runesGroup);
+
+  const mushGroup = new THREE.Group();
+  mushGroup.name = 'ruinGlowMushrooms';
+  const mushMat = new THREE.MeshStandardMaterial({
+    color: 0xa78bfa,
+    emissive: 0x8b5cf6,
+    emissiveIntensity: 0.2,
+    roughness: 0.4,
+  });
+  for (const [mx, mz, ms] of [
+    [-2.8, 0.85, 1.0],
+    [-1.4, 1.15, 0.78],
+    [1.6, 1.0, 0.9],
+    [2.7, -0.75, 0.85],
+  ]) {
+    const cap = new THREE.Mesh(
+      new THREE.SphereGeometry(0.22 * ms, 10, 8, 0, Math.PI * 2, 0, Math.PI * 0.55),
+      mushMat,
+    );
+    cap.position.set(mx, 0.22 * ms, mz);
+    mushGroup.add(cap);
+  }
+  ruins.add(mushGroup);
+
   return ruins;
+}
+
+/** Small translucent underwater fish school for the restored Wetland Lagoon. */
+export function createLagoonFishSchool(): THREE.Group {
+  const school = new THREE.Group();
+  const bodyGeo = new THREE.ConeGeometry(0.11, 0.42, 6);
+  bodyGeo.rotateX(Math.PI / 2);
+  const tailGeo = new THREE.ConeGeometry(0.08, 0.18, 4);
+  tailGeo.rotateX(-Math.PI / 2);
+  tailGeo.translate(0, 0, -0.24);
+  const fishMat = new THREE.MeshStandardMaterial({
+    color: 0x99f6e4,
+    roughness: 0.3,
+    metalness: 0.15,
+  });
+
+  for (let i = 0; i < 10; i++) {
+    const fish = new THREE.Group();
+    const body = new THREE.Mesh(bodyGeo, fishMat);
+    const tail = new THREE.Mesh(tailGeo, fishMat);
+    fish.add(body, tail);
+    school.add(fish);
+  }
+  school.visible = false;
+  return school;
+}
+
+/** Pioneer lava fern clusters growing on lower volcanic slopes as restoration advances. */
+export function createVolcanoPioneerFerns(
+  groundHeightAt: (x: number, z: number) => number,
+): THREE.Group {
+  const ferns = new THREE.Group();
+  const frondGeo = new THREE.ConeGeometry(0.32, 0.95, 5);
+  frondGeo.translate(0, 0.45, 0);
+  const frondMat = new THREE.MeshStandardMaterial({
+    color: 0x65a30d,
+    roughness: 0.75,
+  });
+
+  const spots: Array<[number, number]> = [
+    [54, -52],
+    [60, -44],
+    [48, -64],
+    [66, -38],
+    [92, -46],
+    [102, -62],
+    [50, -82],
+    [98, -94],
+  ];
+
+  for (const [fx, fz] of spots) {
+    const cluster = new THREE.Group();
+    for (let f = 0; f < 4; f++) {
+      const frond = new THREE.Mesh(frondGeo, frondMat);
+      const ang = (f / 4) * Math.PI * 2;
+      frond.rotation.z = 0.42;
+      frond.rotation.y = ang;
+      cluster.add(frond);
+    }
+    cluster.position.set(fx, groundHeightAt(fx, fz) - 0.05, fz);
+    ferns.add(cluster);
+  }
+  ferns.visible = false;
+  return ferns;
 }
 
 export function createAlpineWatchtower(textures: ProceduralTextures): THREE.Group {

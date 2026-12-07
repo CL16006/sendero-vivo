@@ -10,11 +10,18 @@ import {
   X,
 } from 'lucide-react';
 import { BottomDock } from './components/BottomDock';
+import { EventBannerChip } from './components/EventBannerChip';
 import { SpeciesIllustration } from './components/SpeciesIllustration';
 import { TopCompass } from './components/TopCompass';
 import { soundEngine } from './game/audio';
+import { createInitialBiomeHealthMap } from './game/engine/biomeHealth';
 import {
-  CameraTrapState,
+  extractSavedProgress,
+  hasSavedProgressChanged,
+  SavedProgress,
+} from './game/engine/saveProgress';
+import {
+  BiomeId,
   EquipmentId,
   SpeciesDefinition,
   TimeOfDay,
@@ -24,11 +31,19 @@ import {
 import { WorldEngine } from './game/WorldEngine';
 import {
   BIOME_LABELS,
+  CANYON_CENTER_X,
+  CANYON_CENTER_Z,
+  COAST_CENTER_X,
+  COAST_CENTER_Z,
+  LAKE_CENTER_X,
+  LAKE_CENTER_Z,
   MISSION_INTERACTABLES,
   MISSIONS_CATALOG,
   SAMPLE_NODES,
   SPECIES_CATALOG,
   TROPHIC_LINKS,
+  VOLCANO_CENTER_X,
+  VOLCANO_CENTER_Z,
 } from './game/worldData';
 
 const FieldGuideModal = lazy(() =>
@@ -53,21 +68,15 @@ const VolcanoInfoModal = lazy(() =>
 const STORAGE_KEY = 'sendero_vivo_save_v1';
 const VOLCANO_STATIONS_TOTAL = MISSION_INTERACTABLES.filter((i) => i.kind === 'volcano_info');
 
-interface SavedProgress {
-  discoveredSpecies: string[];
-  completedInteractables: string[];
-  completedMissions: string[];
-  discoveredClues: string[];
-  collectedSamples: string[];
-  analyzedSamples: string[];
-  craftedRemedies: string[];
-  healedAnimals: string[];
-  solvedTrophicLinks: string[];
-  cameraTraps: CameraTrapState[];
-  timeOfDay: TimeOfDay;
-  weather: WeatherType;
-  autoCycle: boolean;
-}
+const BIOME_CENTERS: Record<BiomeId, [number, number]> = {
+  bosque: [0, -12],
+  humedal: [LAKE_CENTER_X, LAKE_CENTER_Z],
+  pradera: [54, -8],
+  claro: [-48, -48],
+  canon: [CANYON_CENTER_X, CANYON_CENTER_Z],
+  costa: [COAST_CENTER_X, COAST_CENTER_Z],
+  volcan: [VOLCANO_CENTER_X, VOLCANO_CENTER_Z + 12],
+};
 
 function loadSavedProgress(): SavedProgress {
   try {
@@ -149,6 +158,7 @@ export default function App() {
       scentExposed: false,
       alertedSpeciesName: null,
       ecosystemHealth: 0,
+      biomeHealth: createInitialBiomeHealthMap(),
       biomeDisturbance: {
         bosque: 0,
         humedal: 0,
@@ -166,6 +176,7 @@ export default function App() {
       weather: saved.weather,
       autoCycle: saved.autoCycle,
       postRainActive: false,
+      activeEvent: null,
     };
   });
 
@@ -219,39 +230,8 @@ export default function App() {
       {
         onSnapshot: (next) => {
           setSnapshot(next);
-          const prev = lastSavedRef.current;
-          const progressChanged =
-            !prev ||
-            prev.discoveredSpecies !== next.discoveredSpecies ||
-            prev.completedInteractables !== next.completedInteractables ||
-            prev.completedMissions !== next.completedMissions ||
-            prev.discoveredClues !== next.discoveredClues ||
-            prev.collectedSamples !== next.collectedSamples ||
-            prev.analyzedSamples !== next.analyzedSamples ||
-            prev.craftedRemedies !== next.craftedRemedies ||
-            prev.healedAnimals !== next.healedAnimals ||
-            prev.solvedTrophicLinks !== next.solvedTrophicLinks ||
-            prev.cameraTraps !== next.cameraTraps ||
-            prev.timeOfDay !== next.timeOfDay ||
-            prev.weather !== next.weather ||
-            prev.autoCycle !== next.autoCycle;
-
-          if (progressChanged) {
-            const toSave: SavedProgress = {
-              discoveredSpecies: next.discoveredSpecies,
-              completedInteractables: next.completedInteractables,
-              completedMissions: next.completedMissions,
-              discoveredClues: next.discoveredClues,
-              collectedSamples: next.collectedSamples,
-              analyzedSamples: next.analyzedSamples,
-              craftedRemedies: next.craftedRemedies,
-              healedAnimals: next.healedAnimals,
-              solvedTrophicLinks: next.solvedTrophicLinks,
-              cameraTraps: next.cameraTraps,
-              timeOfDay: next.timeOfDay,
-              weather: next.weather,
-              autoCycle: next.autoCycle,
-            };
+          if (hasSavedProgressChanged(lastSavedRef.current, next)) {
+            const toSave = extractSavedProgress(next);
             lastSavedRef.current = toSave;
             try {
               localStorage.setItem(STORAGE_KEY, JSON.stringify(toSave));
@@ -503,6 +483,28 @@ export default function App() {
   const currentDisturbance = Math.round(snapshot.biomeDisturbance[snapshot.biome] || 0);
   const windDeg = Math.round((snapshot.windAngleRad * 180) / Math.PI);
 
+  const handleEventChipClick = useCallback(() => {
+    const activeEvent = snapshot.activeEvent;
+    if (!activeEvent) return;
+    if (activeEvent.affectedBiomes.includes(snapshot.biome)) {
+      closeAllModals();
+      setMapOpen(true);
+      return;
+    }
+    let nearestBiome = activeEvent.affectedBiomes[0];
+    let bestDist = Infinity;
+    for (const biomeId of activeEvent.affectedBiomes) {
+      const [bx, bz] = BIOME_CENTERS[biomeId];
+      const d = Math.hypot(bx - snapshot.playerX, bz - snapshot.playerZ);
+      if (d < bestDist) {
+        bestDist = d;
+        nearestBiome = biomeId;
+      }
+    }
+    const [tx, tz] = BIOME_CENTERS[nearestBiome];
+    engineRef.current?.setTrackedTarget(BIOME_LABELS[nearestBiome].name, tx, tz);
+  }, [closeAllModals, snapshot.activeEvent, snapshot.biome, snapshot.playerX, snapshot.playerZ]);
+
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-[#0d1511]">
       {/* Isolated WebGL mount container */}
@@ -661,7 +663,22 @@ export default function App() {
             </div>
           )}
         </div>
+
+        <EventBannerChip
+          activeEvent={snapshot.activeEvent}
+          hidden={anyModalOpen}
+          variant="mobile"
+          onClick={handleEventChipClick}
+        />
       </div>
+
+      {/* Top-Right Global Event Chip (Desktop >= md) */}
+      <EventBannerChip
+        activeEvent={snapshot.activeEvent}
+        hidden={anyModalOpen}
+        variant="desktop"
+        onClick={handleEventChipClick}
+      />
 
       {/* Top-Center Directional Compass Strip */}
       <TopCompass cameraYaw={snapshot.cameraYaw} trackedTarget={snapshot.trackedTarget} />
@@ -951,6 +968,7 @@ export default function App() {
             cameraTraps={snapshot.cameraTraps}
             windAngleRad={snapshot.windAngleRad}
             windStrength={snapshot.windStrength}
+            activeEvent={snapshot.activeEvent}
             onClose={handleCloseMap}
             onTrackTarget={handleTrackTarget}
           />

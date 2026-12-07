@@ -13,6 +13,33 @@ export type TimeOfDay = 'amanecer' | 'mediodia' | 'atardecer' | 'crepusculo';
 
 export type WeatherType = 'despejado' | 'lluvia' | 'niebla';
 
+export type GlobalEventId =
+  | 'marea'
+  | 'tormenta_bioluminiscente'
+  | 'pulso_volcanico';
+
+export type GlobalEventPhase =
+  | 'inactivo'
+  | 'aviso'
+  | 'activo'
+  | 'post_evento';
+
+export type BiomeStage = 'degradado' | 'recuperacion' | 'floreciente';
+
+export interface BiomeHealthEntry {
+  progress: number; // 0 to 1
+  stage: BiomeStage;
+}
+
+export interface ActiveEventSnapshot {
+  id: GlobalEventId;
+  title: string;
+  phase: Exclude<GlobalEventPhase, 'inactivo'>;
+  remainingSec: number;
+  affectedBiomes: BiomeId[];
+  hint: string;
+}
+
 export type EquipmentId =
   | 'scanner'
   | 'binoculars'
@@ -231,6 +258,7 @@ export interface WorldSnapshot {
   scentExposed: boolean;
   alertedSpeciesName: string | null;
   ecosystemHealth: number; // 0 to 100
+  biomeHealth: Record<BiomeId, BiomeHealthEntry>;
   biomeDisturbance: Record<BiomeId, number>; // 0 to 100
   nearbyTarget: NearbyTargetInfo | null;
   scanProgress: number; // 0 to 1
@@ -246,4 +274,5 @@ export interface WorldSnapshot {
   weather: WeatherType;
   autoCycle: boolean;
   postRainActive: boolean;
+  activeEvent: ActiveEventSnapshot | null;
 }

@@ -1,7 +1,8 @@
 import React from 'react';
 import { Wind, X } from 'lucide-react';
-import { CameraTrapState } from '../game/types';
+import { ActiveEventSnapshot, BiomeId, CameraTrapState } from '../game/types';
 import {
+  BIOME_LABELS,
   CANYON_CENTER_X,
   CANYON_CENTER_Z,
   COAST_CENTER_X,
@@ -30,6 +31,7 @@ interface MapRadarModalProps {
   cameraTraps?: CameraTrapState[];
   windAngleRad?: number;
   windStrength?: number;
+  activeEvent?: ActiveEventSnapshot | null;
   onClose: () => void;
   onTrackTarget: (label: string, x: number, z: number) => void;
 }
@@ -46,6 +48,7 @@ export const MapRadarModal: React.FC<MapRadarModalProps> = ({
   cameraTraps = [],
   windAngleRad = 0,
   windStrength = 0.5,
+  activeEvent = null,
   onClose,
   onTrackTarget,
 }) => {
@@ -67,6 +70,29 @@ export const MapRadarModal: React.FC<MapRadarModalProps> = ({
   const volcanoPt = toSvg(VOLCANO_CENTER_X, VOLCANO_CENTER_Z);
 
   const windDeg = Math.round((windAngleRad * 180) / Math.PI);
+  const claroPt = toSvg(-48, -48);
+  const praderaPt = toSvg(54, -8);
+  const bosquePt = toSvg(0, -12);
+
+  const biomeHalos: Record<BiomeId, { x: number; y: number; r: number }> = {
+    bosque: { x: bosquePt.x, y: bosquePt.y, r: 30 * scale },
+    humedal: { x: lakePt.x, y: lakePt.y, r: 30 * scale },
+    pradera: { x: praderaPt.x, y: praderaPt.y, r: 28 * scale },
+    claro: { x: claroPt.x, y: claroPt.y, r: 28 * scale },
+    canon: { x: canyonPt.x, y: canyonPt.y, r: 34 * scale },
+    costa: { x: coastPt.x, y: coastPt.y, r: 34 * scale },
+    volcan: { x: volcanoPt.x, y: volcanoPt.y, r: 46 * scale },
+  };
+
+  const eventRemaining = activeEvent ? Math.max(0, Math.ceil(activeEvent.remainingSec)) : 0;
+  const eventPhaseTag =
+    activeEvent?.phase === 'aviso'
+      ? `Iniciando en ${eventRemaining}s`
+      : activeEvent?.phase === 'post_evento'
+        ? `Ventana ecológica activa (${eventRemaining}s)`
+        : activeEvent
+          ? `Fenómeno en curso (${eventRemaining}s)`
+          : null;
 
   return (
     <div
@@ -105,6 +131,13 @@ export const MapRadarModal: React.FC<MapRadarModalProps> = ({
         </div>
 
         <div className="p-5 flex flex-col items-center">
+          {activeEvent && eventPhaseTag && (
+            <div className="mb-3 w-full max-w-[460px] flex items-center justify-between gap-2 px-3 py-1.5 rounded-lg bg-white/5 border border-white/12 text-xs">
+              <span className="font-semibold text-[#f4f1ea] truncate">{activeEvent.title}</span>
+              <span className="font-mono-tabular text-emerald-300 shrink-0">{eventPhaseTag}</span>
+            </div>
+          )}
+
           <svg
             viewBox={`0 0 ${size} ${size}`}
             className="w-full max-w-[460px] aspect-square rounded-xl bg-[#09111a] border border-white/10"
@@ -118,6 +151,30 @@ export const MapRadarModal: React.FC<MapRadarModalProps> = ({
               stroke="rgba(255,255,255,0.12)"
               strokeWidth="1.5"
             />
+
+            {/* Subtle active-event biome halos rendered underneath interactive pins */}
+            {activeEvent &&
+              activeEvent.affectedBiomes.map((biomeId) => {
+                const halo = biomeHalos[biomeId];
+                const color = BIOME_LABELS[biomeId].color;
+                return (
+                  <circle
+                    key={`halo-${biomeId}`}
+                    cx={halo.x}
+                    cy={halo.y}
+                    r={halo.r}
+                    fill={color}
+                    fillOpacity={activeEvent.phase === 'activo' ? 0.14 : 0.08}
+                    stroke={color}
+                    strokeOpacity={0.65}
+                    strokeWidth="1.5"
+                    strokeDasharray={activeEvent.phase === 'aviso' ? '4 4' : undefined}
+                    className={`pointer-events-none motion-reduce:animate-none ${
+                      activeEvent.phase === 'activo' ? 'animate-pulse' : ''
+                    }`}
+                  />
+                );
+              })}
 
             {/* Western coastal water inlet */}
             <path
@@ -396,6 +453,12 @@ export const MapRadarModal: React.FC<MapRadarModalProps> = ({
               <span className="text-rose-400 font-bold">+</span> Rescate
             </span>
           </div>
+
+          <p className="mt-2.5 text-[11px] text-[#9c9a90] text-center">
+            {activeEvent
+              ? activeEvent.hint
+              : 'Ecosistema estable · sin fenómenos activos en este momento'}
+          </p>
         </div>
       </div>
     </div>
