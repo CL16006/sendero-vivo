@@ -485,7 +485,10 @@ export function createResearchCamp(textures: ProceduralTextures): THREE.Group {
 
   const timberMat = new THREE.MeshStandardMaterial({ map: textures.bark, color: 0x8b674b, roughness: 0.85 });
   const plankMat = new THREE.MeshStandardMaterial({ map: textures.woodPlank, roughness: 0.78 });
-  const canvasMat = new THREE.MeshStandardMaterial({ color: 0xe9e0cc, roughness: 0.9 });
+  const canvasMat = new THREE.MeshStandardMaterial({
+    color: 0xe9e0cc,
+    roughness: 0.9,
+  });
   const metalMat = new THREE.MeshStandardMaterial({ color: 0x94a3b8, roughness: 0.3, metalness: 0.85 });
   const solarMat = new THREE.MeshPhysicalMaterial({
     map: textures.solarPanel,
@@ -534,6 +537,18 @@ export function createResearchCamp(textures: ProceduralTextures): THREE.Group {
   tableTop.castShadow = true;
   camp.add(tableTop);
 
+  for (const [lx, lz] of [
+    [-1.55, -1.02],
+    [0.35, -1.02],
+    [-1.55, -0.18],
+    [0.35, -0.18],
+  ]) {
+    const leg = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.8, 0.1), timberMat);
+    leg.position.set(lx, 0.75, lz);
+    leg.castShadow = true;
+    camp.add(leg);
+  }
+
   const crate = new THREE.Mesh(new THREE.BoxGeometry(0.75, 0.65, 0.75), plankMat);
   crate.position.set(1.8, 0.68, -1.2);
   crate.castShadow = true;
@@ -555,6 +570,8 @@ export function createResearchCamp(textures: ProceduralTextures): THREE.Group {
   lanternLamp.position.set(3.6, 2.45, 2.7);
   camp.add(lanternLamp);
 
+  camp.userData.roofMaterials = [canvasMat, solarMat];
+  camp.userData.roofMeshes = [roofLeft, roofRight, solar];
   return camp;
 }
 

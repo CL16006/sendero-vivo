@@ -4,6 +4,9 @@ import {
   ArrowUp,
   BookOpen,
   CheckCircle2,
+  Crosshair,
+  Eye,
+  EyeOff,
   ScanLine,
   Volume2,
   Wind,
@@ -13,6 +16,7 @@ import { BottomDock } from './components/BottomDock';
 import { EventBannerChip } from './components/EventBannerChip';
 import { SpeciesIllustration } from './components/SpeciesIllustration';
 import { TopCompass } from './components/TopCompass';
+import { TouchJoystick } from './components/TouchJoystick';
 import { soundEngine } from './game/audio';
 import { createInitialBiomeHealthMap } from './game/engine/biomeHealth';
 import {
@@ -734,7 +738,7 @@ export default function App() {
       {snapshot.nearbyTarget && !anyModalOpen && (
         <div
           className="fixed left-1/2 -translate-x-1/2 z-20 pointer-events-auto"
-          style={{ bottom: dockCollapsed ? '56px' : '128px' }}
+          style={{ bottom: dockCollapsed ? '56px' : isTouchDevice ? '236px' : '96px' }}
         >
           <button
             type="button"
@@ -780,83 +784,64 @@ export default function App() {
 
       {/* Subtle Keyboard Controls Hint */}
       {!dockCollapsed && !isTouchDevice && (
-        <div className="hidden xl:flex fixed bottom-4 left-4 z-10 pointer-events-none text-[11px] text-[#c7c4b8]/75 bg-[#0e1511]/82 border border-white/10 px-3 py-1.5 rounded-xl">
-          WASD mover · Shift correr · Z sigilo · 1-6 equipo · F usar · E escanear · L lab
+        <div className="hidden xl:flex fixed bottom-3 left-4 z-10 pointer-events-none text-[11px] font-mono-tabular text-[#a5a399] bg-[#0e1511]/92 border border-white/12 px-3 py-1.5 rounded-xl shadow-lg">
+          WASD · Shift · Z sigilo · 1-6 · E · F
         </div>
       )}
 
-      {/* Touch / Mobile D-pad & Jump/Scan/Stealth Controls */}
+      {/* Touch / Mobile analog joystick + Jump/Scan/Stealth Controls */}
       {isTouchDevice && !dockCollapsed && (
-        <div className="fixed bottom-28 inset-x-4 z-20 flex items-end justify-between pointer-events-none">
-          <div className="pointer-events-auto grid grid-cols-3 gap-1 w-28">
-            <div />
-            <button
-              type="button"
-              onPointerDown={() => engineRef.current?.setVirtualMove(0, -1)}
-              onPointerUp={() => engineRef.current?.setVirtualMove(0, 0)}
-              onPointerCancel={() => engineRef.current?.setVirtualMove(0, 0)}
-              className="h-9 rounded-lg bg-[#0e1511]/90 border border-white/15 text-xs font-bold text-white"
-            >
-              ▲
-            </button>
-            <div />
-            <button
-              type="button"
-              onPointerDown={() => engineRef.current?.setVirtualMove(-1, 0)}
-              onPointerUp={() => engineRef.current?.setVirtualMove(0, 0)}
-              onPointerCancel={() => engineRef.current?.setVirtualMove(0, 0)}
-              className="h-9 rounded-lg bg-[#0e1511]/90 border border-white/15 text-xs font-bold text-white"
-            >
-              ◀
-            </button>
-            <button
-              type="button"
-              onPointerDown={() => engineRef.current?.setVirtualMove(0, 1)}
-              onPointerUp={() => engineRef.current?.setVirtualMove(0, 0)}
-              onPointerCancel={() => engineRef.current?.setVirtualMove(0, 0)}
-              className="h-9 rounded-lg bg-[#0e1511]/90 border border-white/15 text-xs font-bold text-white"
-            >
-              ▼
-            </button>
-            <button
-              type="button"
-              onPointerDown={() => engineRef.current?.setVirtualMove(1, 0)}
-              onPointerUp={() => engineRef.current?.setVirtualMove(0, 0)}
-              onPointerCancel={() => engineRef.current?.setVirtualMove(0, 0)}
-              className="h-9 rounded-lg bg-[#0e1511]/90 border border-white/15 text-xs font-bold text-white"
-            >
-              ▶
-            </button>
+        <div className="fixed bottom-24 inset-x-4 z-20 flex items-end justify-between pointer-events-none">
+          <div className="pointer-events-auto">
+            <TouchJoystick onMove={(x, z) => engineRef.current?.setVirtualMove(x, z)} />
           </div>
 
-          <div className="pointer-events-auto flex flex-wrap justify-end gap-1.5 max-w-[190px]">
+          <div className="pointer-events-auto grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() => engineRef.current?.toggleCrouch()}
-              className="px-3 py-2 rounded-lg bg-[#0e1511]/90 border border-white/15 text-xs font-semibold text-white"
+              aria-pressed={snapshot.isCrouching}
+              className={`min-h-[44px] min-w-[96px] flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold shadow-xl select-none touch-manipulation transition-all active:scale-95 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
+                snapshot.isCrouching
+                  ? 'bg-amber-500/20 border-amber-400/50 text-amber-200'
+                  : 'bg-[#0e1511]/92 border-white/15 text-[#f4f1ea] hover:bg-[#152019]'
+              }`}
             >
-              Sigilo
+              {snapshot.isCrouching ? (
+                <EyeOff className="w-3.5 h-3.5 text-amber-300 shrink-0" aria-hidden="true" />
+              ) : (
+                <Eye className="w-3.5 h-3.5 text-[#a5a399] shrink-0" aria-hidden="true" />
+              )}
+              <span>Sigilo</span>
             </button>
             <button
               type="button"
               onClick={() => engineRef.current?.useEquippedTool()}
-              className="px-3 py-2 rounded-lg bg-cyan-600/85 border border-cyan-400/30 text-xs font-semibold text-white"
+              aria-pressed={snapshot.binocularsActive || snapshot.droneActive}
+              className={`min-h-[44px] min-w-[96px] flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl border text-xs font-semibold shadow-xl select-none touch-manipulation transition-all active:scale-95 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
+                snapshot.binocularsActive || snapshot.droneActive
+                  ? 'bg-sky-500/20 border-sky-400/50 text-sky-200'
+                  : 'bg-[#0e1511]/92 border-white/15 text-[#f4f1ea] hover:bg-[#152019]'
+              }`}
             >
-              Equipo
+              <Crosshair className="w-3.5 h-3.5 text-sky-300 shrink-0" aria-hidden="true" />
+              <span>Equipo</span>
             </button>
             <button
               type="button"
               onClick={() => engineRef.current?.triggerJump()}
-              className="px-3 py-2 rounded-lg bg-[#0e1511]/90 border border-white/15 text-xs font-semibold text-white"
+              className="min-h-[44px] min-w-[96px] flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#0e1511]/92 border border-white/15 text-xs font-semibold text-[#f4f1ea] shadow-xl select-none touch-manipulation transition-all hover:bg-[#152019] active:scale-95 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
             >
-              Saltar
+              <ArrowUp className="w-3.5 h-3.5 text-[#d6d3c9] shrink-0" aria-hidden="true" />
+              <span>Saltar</span>
             </button>
             <button
               type="button"
               onClick={() => engineRef.current?.triggerInteract()}
-              className="px-3 py-2 rounded-lg bg-emerald-600/90 border border-emerald-400/30 text-xs font-semibold text-white"
+              className="min-h-[44px] min-w-[96px] flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#152019]/95 border border-emerald-400/50 text-xs font-semibold text-[#f4f1ea] shadow-xl select-none touch-manipulation transition-all hover:bg-emerald-950/60 active:scale-95 cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
             >
-              Escanear
+              <ScanLine className="w-3.5 h-3.5 text-emerald-400 shrink-0" aria-hidden="true" />
+              <span>Escanear</span>
             </button>
           </div>
         </div>

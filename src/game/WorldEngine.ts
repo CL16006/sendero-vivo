@@ -391,6 +391,8 @@ export class WorldEngine {
   };
 
   private trackedTarget: { label: string; x: number; z: number } | null = null;
+  private campRoofMaterials: THREE.Material[] = [];
+  private campRoofMeshes: THREE.Mesh[] = [];
 
   private playerPos = new THREE.Vector3(0, 0, 6);
   private playerVelY = 0;
@@ -1313,11 +1315,29 @@ export class WorldEngine {
   }
 
   private buildLandmarks() {
-    // 1. Ecological Research Camp (0, -2)
+    // 1. Ecological Research Camp (0, -2) — open-sided walkable deck with solid posts & furniture
     const camp = createResearchCamp(this.textures);
     camp.position.set(0, groundHeightAt(0, -2), -2);
     this.scene.add(camp);
-    this.obstacles.push({ x: 0, z: -2, r: 3.1 });
+    if (Array.isArray(camp.userData.roofMaterials)) {
+      this.campRoofMaterials = camp.userData.roofMaterials as THREE.Material[];
+    }
+    if (Array.isArray(camp.userData.roofMeshes)) {
+      this.campRoofMeshes = camp.userData.roofMeshes as THREE.Mesh[];
+    }
+    for (const [px, pz] of [
+      [-3.0, -4.3],
+      [3.0, -4.3],
+      [-3.0, 0.3],
+      [3.0, 0.3],
+    ]) {
+      this.obstacles.push({ x: px, z: pz, r: 0.16 });
+    }
+    for (const tx of [-1.35, -0.6, 0.15]) {
+      this.obstacles.push({ x: tx, z: -2.6, r: 0.25 });
+    }
+    this.obstacles.push({ x: 1.8, z: -3.2, r: 0.38 });
+    this.obstacles.push({ x: 3.6, z: 0.7, r: 0.12 });
 
     // 2. Wetland Boardwalk Dock (-20, 26)
     const dock = createWetlandDock(this.textures);
@@ -3989,6 +4009,35 @@ export class WorldEngine {
       this.currentCamPos.z,
     );
     this.camera.lookAt(this.currentLookAt);
+
+    if (this.campRoofMaterials.length > 0) {
+      const insideCamp =
+        !this.droneActive &&
+        Math.abs(this.playerPos.x) <= 3.45 &&
+        Math.abs(this.playerPos.z + 2) <= 2.75;
+      const targetOpacity = insideCamp ? 0.22 : 1.0;
+      let roofFading = false;
+      for (const mat of this.campRoofMaterials) {
+        if (Math.abs(mat.opacity - targetOpacity) > 0.005) {
+          mat.opacity = THREE.MathUtils.damp(mat.opacity, targetOpacity, 10, delta);
+        }
+        if (targetOpacity === 1 && mat.opacity >= 0.995) {
+          mat.opacity = 1;
+        }
+        const shouldBeTransparent = mat.opacity < 0.999;
+        if (shouldBeTransparent) roofFading = true;
+        // Only enter the transparent render pass while the roof is actually
+        // fading; opaque roofs keep depth writing and avoid sorting artifacts.
+        if (mat.transparent !== shouldBeTransparent) {
+          mat.transparent = shouldBeTransparent;
+          mat.depthWrite = !shouldBeTransparent;
+          mat.needsUpdate = true;
+        }
+      }
+      for (const mesh of this.campRoofMeshes) {
+        mesh.castShadow = !roofFading;
+      }
+    }
   }
 
   private syncProgressCaches() {

@@ -4,6 +4,7 @@ import { WATER_LEVEL, SPECIES_CATALOG, groundHeightAt } from '../worldData';
 import { evaluateSpeciesBlockedReason } from './speciesGating';
 import {
   getCoastalObjectY,
+  getWalkableFloorAt,
   getWaterInfoAt,
   getWaterLevelAt,
   isCoastWaterPoint,
@@ -29,6 +30,16 @@ describe('worldWater regressions', () => {
     const pierInfo = getWaterInfoAt(-91.5, 8, 1.0, WATER_LEVEL + 1.2, 0.45);
     assert.equal(pierInfo.onStructure, true);
     assert.equal(pierInfo.waterDepth, 0);
+  });
+
+  it('supports stepping onto and walking inside the Research Camp deck at (0, -2)', () => {
+    const campTop = groundHeightAt(0, -2) + 0.35;
+    const insideDeck = getWalkableFloorAt(0.5, -1.0, groundHeightAt(0.5, -1.0));
+    assert.equal(insideDeck.onStructure, true);
+    assert.ok(Math.abs(insideDeck.floorY - campTop) < 1e-6);
+
+    const outsideDeck = getWalkableFloorAt(0, 2.0, groundHeightAt(0, 2.0));
+    assert.equal(outsideDeck.onStructure, false);
   });
 
   it('keeps benthic species anchored to seabed while ghost_net floats with tide', () => {

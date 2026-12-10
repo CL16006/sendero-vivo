@@ -35,6 +35,12 @@ export function getWalkableFloorAt(
 ): WalkableFloorResult {
   const terrainY = groundHeightAt(x, z);
 
+  // Ecological Research Camp wooden deck at (0, -2), size 6.8 x 5.4, top = groundHeightAt(0, -2) + 0.35
+  const campTop = groundHeightAt(0, -2) + 0.35;
+  if (Math.abs(x) <= 3.4 && Math.abs(z + 2) <= 2.7 && currentY >= campTop - 0.55) {
+    return { floorY: Math.max(terrainY, campTop), onStructure: true };
+  }
+
   // Wetland Boardwalk Dock at (-20, 26), rotated 0.68 rad, deck top = WATER_LEVEL + 0.86
   const dx = x + 20;
   const dz = z - 26;
