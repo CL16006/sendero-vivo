@@ -2,6 +2,8 @@
 
 Aplicación web interactiva en 3D desarrollada con **React**, **TypeScript** y **Three.js**, donde exploras un ecosistema vivo compuesto por siete biomas, catalogas especies de flora y fauna, recolectas muestras de campo, analizas cadenas tróficas y completas misiones de restauración ecológica.
 
+**Demo en vivo:** [https://sendero-vivo.netlify.app/](https://sendero-vivo.netlify.app/)
+
 ---
 
 ## Características principales
